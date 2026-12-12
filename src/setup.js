@@ -3,6 +3,7 @@
 const production = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev$/;
 const encoder = new TextEncoder();
 const headers = {
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
@@ -33,7 +34,7 @@ function page(target) {
   const html = `<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Webhook 注册 · TPChatbot</title>
+<title>一次性安装助手 · TPChatbot</title>
 <style nonce="${nonce}">
 *{box-sizing:border-box}body{margin:0;color:#152e3b;background:#eff5f5;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
 main{max-width:580px;margin:8vh auto;padding:20px}header{display:flex;gap:10px;align-items:center;font-weight:700;letter-spacing:.04em;color:#08675d}
@@ -48,12 +49,12 @@ button:disabled{opacity:.7;cursor:default}#result:empty{display:none}#result{pad
 #result.good{background:#e9f8ef;color:#12543a}
 </style></head><body><main>
 <header><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#006b60"/><path d="M7 9h22v15H17l-6 5v-5H7z" fill="white"/><path d="M12 14h12M12 19h8" stroke="#006b60" stroke-width="2"/></svg>TPChatbot</header>
-<section><h1>注册 Telegram Webhook</h1>
+<section><h1>一次性注册 Telegram Webhook</h1>
 <p>请核对下方地址属于你的正式 Worker。注册会替换此机器人的原有 Webhook，并保留待处理的更新。</p>
 <label for="target">接收地址</label><code id="target">${target}</code>
-<label for="secret">Webhook 密钥</label>
-<input type="password" id="secret" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="256" placeholder="粘贴部署时设置的 WEBHOOK_SECRET">
-<small>仅在本页生成短时签名。无需输入 Bot Token。</small>
+<label for="secret">一次性安装密钥</label>
+<input type="password" id="secret" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="粘贴部署时设置的 SETUP_SECRET">
+<small>页面有效期 60 秒，过期请刷新。请勿输入 Bot Token 或消息密钥。注册成功后入口自动关闭。</small>
 <button type="button" id="register" disabled>一键注册 Webhook</button>
 <noscript>请开启 JavaScript 后刷新页面。</noscript>
 <p id="result" role="status" aria-live="polite"></p></section>
@@ -68,8 +69,8 @@ button.onclick = async () => {
   if (button.disabled) return;
   const secret = field.value.trim();
   field.value = "";
-  if (!/^[A-Za-z0-9_-]{32,256}$/.test(secret)) {
-    result.textContent = "请填写部署时配置的 WEBHOOK_SECRET。";
+  if (!/^[0-9a-f]{32}$/.test(secret)) {
+    result.textContent = "请填写部署时配置的 SETUP_SECRET。";
     field.focus();
     return;
   }
@@ -79,7 +80,7 @@ button.onclick = async () => {
   try {
     const enc = new TextEncoder();
     const key = await crypto.subtle.importKey("raw", enc.encode(secret), {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
-    const payload = "tpchatbot:register:v1|" + target + "|" + issued;
+    const payload = "tpchatbot:register:v2|" + target + "|" + issued;
     const mac = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
     const proof = Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2,"0")).join("");
     const response = await fetch("/setup", {method:"POST", mode:"same-origin", credentials:"same-origin",
@@ -110,35 +111,124 @@ async function authorized(request, secret, target) {
   const proof=request.headers.get("X-Setup-Proof");
   if (!/^\d{13}$/.test(time) || !/^[0-9a-f]{64}$/.test(proof)) return false;
   const age=Date.now()-Number(time);
-  if (age< -10000 || age>5*60*1000) return false;
+  if (age< -2000 || age>60000) return false;
   const key=await crypto.subtle.importKey("raw",encoder.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["verify"]);
   const mac=Uint8Array.from(proof.match(/../g), pair=>parseInt(pair,16));
-  return crypto.subtle.verify("HMAC",key,mac,encoder.encode("tpchatbot:register:v1|"+target+"|"+time));
+  return crypto.subtle.verify("HMAC",key,mac,encoder.encode("tpchatbot:register:v2|"+target+"|"+time));
 }
 
-// Best-effort double-click guard within this isolate. No new database or binding.
-let lastRegistration=0;
-export async function setup(request,url,env,ready,api) {
-  if (env.DISABLE_WEBHOOK_SETUP==="yes") return reply("Not found",404);
+// Only a confirmed, permanent lock may be cached. Never cache an open decision.
+const locked = new WeakSet();
+function enabled(env) {
+  return env.DISABLE_WEBHOOK_SETUP!=="yes" && /^[0-9a-f]{32}$/.test(env.SETUP_SECRET || "") &&
+    env.SETUP_SECRET!==env.WEBHOOK_SECRET?.toLowerCase();
+}
+const closed = () => reply("Not found",404);
+const unavailable = () => reply("无法核实安装状态。请先检查机器人收发和 Worker 配置。",503);
+
+async function emptyRequest(request) {
+  if (request.headers.has("Content-Length") && request.headers.get("Content-Length")!=="0") return false;
+  if (!request.body) return true;
+  const reader=request.body.getReader();
+  try {
+    const {done}=await reader.read();
+    if (!done) reader.cancel().catch(()=>{});
+    return done;
+  } catch { return false; }
+}
+
+export async function setup(request,url,env,ready) {
+  if (!enabled(env) || locked.has(env)) return closed();
   if (request.method!=="GET" && request.method!=="POST") return reply("Method not allowed",405);
   const target=destination(url,env);
-  if (!target || url.search) return reply("请从正式的 HTTPS Worker 地址打开注册页，不要附加参数。",400);
-  if (!ready) return reply("服务尚未就绪。请核对 Worker 运行时设置和存储绑定。",503);
-  if (request.method==="GET") return page(target);
-  if (request.headers.get("Origin")!==url.origin ||
-      (request.body!==null && request.headers.get("Content-Length")!=="0") ||
-      !await authorized(request,env.WEBHOOK_SECRET,target)) {
-    return reply("验证失败或页面已过期。请刷新后使用正确的 Webhook 密钥。",403);
+  if (!target || url.search) return reply("请使用正式的 HTTPS Worker 地址，不要附加参数。",400);
+  if (!ready) return unavailable();
+  const post=request.method==="POST";
+  if (post && (request.headers.get("Origin")!==url.origin ||
+      !await authorized(request,env.SETUP_SECRET,target) || !await emptyRequest(request))) {
+    return reply("验证失败或页面已过期。请刷新后使用独立的安装密钥。",403);
   }
-  if (Date.now()-lastRegistration<15000) return reply("刚刚已提交注册请求，请稍后再试。",429);
-  lastRegistration=Date.now();
-  const r=await api(env,"setWebhook",{url:target,secret_token:env.WEBHOOK_SECRET,
+  try {
+    const stub=env.BOT.get(env.BOT.idFromName("singleton"));
+    const headers={"Origin":url.origin};
+    if (post) for (const name of ["X-Setup-Time","X-Setup-Proof"]) headers[name]=request.headers.get(name);
+    const res=await stub.fetch("https://internal/setup",{method:request.method,headers});
+    if (res.status===204 && !post) return page(target);
+    if (res.status===404 || (post && res.status===200)) locked.add(env);
+    return res;
+  } catch { return unavailable(); }
+}
+
+const retry = () => reply("请等待至少 60 秒，刷新页面后再试。如 Telegram 要求更长时间，请稍后重试。",429);
+const uncertain = () => reply("注册结果未确认，入口已锁定。请先测试收发，必要时更换 SETUP_SECRET 后再部署。",502);
+
+// Executed only in the existing singleton. Persist the claim before sending
+// anything to Telegram. A crash or ambiguous write must not release the claim.
+export async function register(bot,request) {
+  const {env,db}=bot;
+  if (!enabled(env)) return closed();
+  const target=destination(new URL(request.headers.get("Origin")),env);
+  if (!target) return unavailable();
+  const post=request.method==="POST";
+  if (post && !await authorized(request,env.SETUP_SECRET,target)) return reply("请刷新后重试。",403);
+  const digest=await crypto.subtle.digest("SHA-256",encoder.encode(env.SETUP_SECRET));
+  const key=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+  const now=bot.now(), day=Math.floor(now/86400000);
+  function check(m) {
+    const s=m.setup;
+    if (s?.key===key && s.phase==="done") return closed();
+    if (s?.key===key && s.phase==="claimed") return uncertain();
+    if (s?.day===day) return reply("今日已完成注册，请在 UTC 次日再试。",429);
+    if (s?.next>now) return retry();
+  }
+  // Avoid a SQL read for every public page view. This mirror is only for GET.
+  // POST always checks the current record inside the admission transaction.
+  if (bot.installStatus?.key!==key || post) {
+    const cfg=db.run("SELECT scope,usage FROM config WHERE id=1");
+    if (cfg.scope!==db.scope) return unavailable();
+    bot.installStatus={key,setup:JSON.parse(cfg.usage).setup,
+      used:!!db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",key)};
+  }
+  if (bot.installStatus.used && bot.installStatus.setup?.key!==key) return closed();
+  const denial=check(bot.installStatus);
+  if (denial) return denial;
+  if (!post) return new Response(null,{status:204});
+  const issued=Number(request.headers.get("X-Setup-Time"));
+  const rejected=db.tx(m=>{
+    const denied=check(m);
+    if (denied) return denied;
+    // Strictly increasing signed page times consume all older proofs, even on rejection.
+    if (issued<=(m.setup?.issued||0)) return reply("请刷新后重试。",403);
+    if (m.api>7998) return unavailable();
+    // Retain fingerprints across rotations so that rolling back secrets cannot reopen a used key.
+    if (db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",key)) return closed();
+    db.run("INSERT INTO used_setup_keys VALUES(?)",key);
+    m.api+=2; // Reserve both calls, including verification, even on partial failure.
+    m.setup={phase:"claimed",key,issued,next:now+60000};
+  });
+  bot.installStatus=null;
+  if (rejected) return rejected;
+  function finish(phase,delay=0) {
+    db.tx(m=>{
+      const s=m.setup;
+      if (s.key!==key || s.issued!==issued || s.phase!=="claimed") throw Error("registration changed");
+      if (phase==="retry") db.run("DELETE FROM used_setup_keys WHERE digest=?",key);
+      s.phase=phase;
+      s.next=Math.max(s.next,bot.now()+delay);
+      if (phase==="done") s.day=Math.floor(bot.now()/86400000);
+    });
+    bot.installStatus=null;
+  }
+  const result=await bot.api(env,"setWebhook",{url:target,secret_token:env.WEBHOOK_SECRET,
     allowed_updates:["message","callback_query"],drop_pending_updates:false,max_connections:4});
-  if (r.retry) return reply("Telegram 暂时限流，请稍后再试。",429);
-  if (!r.ok || r.result!==true) return reply("未能确认注册。请核对 Bot Token、Worker 地址和网络。",502);
-  const info=await api(env,"getWebhookInfo",{});
-  if (!info.ok || info.result?.url!==target) {
-    return reply("已提交注册，但未能核实回调地址。请检查 Telegram 配置后再试。",502);
+  if (result.unknown || result.blocked) return uncertain();
+  if (!result.ok) {
+    finish("retry",(result.retry||0)*1000);
+    return result.retry ? retry() : reply("Telegram 拒绝注册。请核对配置，等待 60 秒后刷新页面。",502);
   }
-  return reply("已核对 Telegram 回调地址。请私聊机器人发送一条消息，完成答题后在管理群中测试回复。",200);
+  if (result.result!==true) return uncertain();
+  const info=await bot.api(env,"getWebhookInfo",{});
+  if (!info.ok || info.result?.url!==target) return uncertain();
+  finish("done");
+  return reply("注册成功，安装入口已关闭。请私聊机器人，完成答题后在管理群中测试回复。",200);
 }

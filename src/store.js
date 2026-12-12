@@ -8,9 +8,11 @@ export class Store {
     this.ctx=ctx;
     this.sql=ctx.storage.sql;
     this.now=now;
+    this.outsideReads=0;
     this.scope=env.BOT_TOKEN.split(":")[0]+":"+env.SUPERGROUP_ID+":"+env.LEGACY_MODE;
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, scope TEXT, usage TEXT)",
+      "CREATE TABLE IF NOT EXISTS used_setup_keys (digest TEXT PRIMARY KEY)",
       "CREATE TABLE IF NOT EXISTS users (uid INTEGER PRIMARY KEY, thread INTEGER UNIQUE, data TEXT)",
       "CREATE TABLE IF NOT EXISTS rates (id TEXT PRIMARY KEY, value REAL, stamp INTEGER)",
       "CREATE INDEX IF NOT EXISTS rates_t ON rates(stamp)",
@@ -29,6 +31,10 @@ export class Store {
     if(this.meter) {
       this.meter.read+=cursor.rowsRead;
       this.meter.write+=cursor.rowsWritten;
+    } else {
+      const day=Math.floor(this.now()/DAY);
+      if(this.readDay!==day) { this.readDay=day; this.outsideReads=0; }
+      this.outsideReads+=cursor.rowsRead;
     }
     return rows[0];
   }
@@ -41,15 +47,18 @@ export class Store {
       if(cfg.scope!==this.scope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0});
+      const extra=this.outsideReads;
+      m.read+=extra;
       const ratio=ingress ? 0.76 : 1;
       if(m.write>=78000*ratio || m.read>=3000000*ratio ||
         (ingress && (m.received>=2000 || m.api>=8000 || this.sql.databaseSize>256*1024*1024))) throw new BudgetError();
       this.meter=m;
       try {
         const result=fn(m);
-        m.read+=2;
+        m.read++;
         m.write+=2;
         this.sql.exec("UPDATE config SET usage=? WHERE id=1",encode(m));
+        this.outsideReads-=extra;
         return result;
       } finally { this.meter=null; }
     });
@@ -119,12 +128,29 @@ export class Store {
     return this.run("SELECT uid FROM users WHERE thread=?",thread)?.uid;
   }
   save(u) {
+    u.lastActive=this.now();
     this.run("INSERT INTO users VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET thread=excluded.thread,data=excluded.data",
       u.uid,u.thread||null,encode(u));
   }
   collect() {
     const now=this.now();
-    this.tx(()=>{
+    this.tx(m=>{
+      // Sweep a bounded primary-key range. Keep mapped, banned and trusted
+      // identities, and never erase data that legacy import would recreate.
+      if (this.scope.endsWith(":fresh") && (!m.sweepAt || now-m.sweepAt>=3600000)) {
+        const cursor=this.sql.exec("SELECT uid,data FROM users WHERE uid>? ORDER BY uid LIMIT 24",m.sweep||0);
+        const rows=cursor.toArray();
+        m.read+=cursor.rowsRead;
+        for(const row of rows) {
+          const u=JSON.parse(row.data);
+          if(!u.lastActive) { this.save(u); continue; }
+          if(u.lastActive>now-30*DAY || u.thread || u.ban || u.closed || u.creating ||
+              u.verified==="trusted" || u.verified>now || u.blockedUntil>now) continue;
+          this.run("DELETE FROM users WHERE uid=? AND thread IS NULL",row.uid);
+        }
+        m.sweep=rows.length===24?rows.at(-1).uid:0;
+        m.sweepAt=now;
+      }
       this.run("DELETE FROM seen WHERE update_id IN (SELECT update_id FROM seen WHERE stamp<? ORDER BY stamp LIMIT 24)",now-2*DAY);
       this.run("DELETE FROM rates WHERE rowid IN (SELECT rowid FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24)",now-DAY);
       this.run("DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE due IS NULL AND born<? ORDER BY born LIMIT 16)",now-7*DAY);

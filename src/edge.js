@@ -52,6 +52,8 @@ function normalize(u, env) {
   const thread = m.message_thread_id ?? 0;
   const recovery = /^\/recover ([1-9]\d{0,15})$/.exec(text);
   const cmd = recovery ? "/recover" : text.startsWith("/") ? text : "";
+  if (cmd && (m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
+      m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot)) return;
   if (cmd && !commands.has(cmd) && !recovery) return;
   if (thread !== 0 && !id(thread)) return;
   if (recovery) {
@@ -67,7 +69,7 @@ function normalize(u, env) {
 export async function webhook(request, env) {
   const url = new URL(request.url);
   if (url.pathname === "/setup" || (url.pathname === "/" && request.method === "GET")) {
-    return setup(request, url, env, configured(env), telegram);
+    return setup(request, url, env, configured(env));
   }
   if (url.pathname !== "/webhook") return reject(404);
   if (request.method !== "POST") return reject(405);
@@ -115,7 +117,7 @@ export async function telegram(env, method, body) {
     if (r.status === 429 || j.error_code === 429) {
       return {retry:Math.max(1, Math.ceil(Number(j.parameters?.retry_after) || 5))};
     }
-    if (r.status >= 500 || r.status === 408 || j.error_code >= 500) return {unknown:true};
+    if (j.ok!==false || r.status >= 500 || r.status === 408 || j.error_code >= 500) return {unknown:true};
     return {missing: /(?:message thread|forum topic|thread|topic) (?:not found|deleted)/i.test(j.description || "")};
   } catch { return {unknown:true}; }
   finally { clearTimeout(timer); }

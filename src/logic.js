@@ -2,6 +2,12 @@ import {questions} from "./questions.js";
 import {DAY} from "./store.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+function question() {
+  if (random(2)) return questions[random(questions.length)];
+  const a=1+random(20), b=1+random(15), sum=a+b;
+  return {question:a+" 加 "+b+" 等于几？",correct_answer:String(sum),
+    incorrect_answers:[sum-1,sum+1,sum+2+random(4)].map(String)};
+}
 const token = () => crypto.randomUUID().replaceAll("-","");
 const fresh = uid => ({uid,thread:null,epoch:1,verified:0,closed:false,ban:false,albums:{},pending:[]});
 const trusted = (u,now) => u.verified==="trusted" || u.verified>now;
@@ -55,13 +61,13 @@ export class Logic {
     const db=this.db, now=this.now();
     if(u.challenge?.until>now || u.cooldown>now) return;
     if(!db.take("quiz:"+u.uid,3,300000)) return;
-    const q=questions[random(questions.length)];
+    const q=question();
     const opts=[q.correct_answer,...q.incorrect_answers];
     for(let i=opts.length-1;i>0;i--) {
       const j=random(i+1);
       [opts[i],opts[j]]=[opts[j],opts[i]];
     }
-    u.challenge={token:token(),until:now+300000,fail:0,correct:opts.indexOf(q.correct_answer)};
+    u.challenge={token:token(),until:now+180000,fail:0,correct:opts.indexOf(q.correct_answer)};
     db.push({type:"quiz",uid:u.uid,token:u.challenge.token,question:q.question,opts});
   }
 
@@ -84,8 +90,9 @@ export class Logic {
       u.verified=0;
     }
     if(u.cooldown>now) return;
+    if(!trusted(u,now) && !u.challenge && u.pending.length) expire(u);
     if(!x.start) {
-      if(u.pending.length>=10) {
+      if(u.pending.length>=(trusted(u,now)?10:5)) {
         if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，请稍后重发。");
         return;
       }
@@ -102,13 +109,18 @@ export class Logic {
     if(!u.ban && !u.closed && c && c.token===x.token && c.mid===x.mid && c.until>this.now()) {
       if(x.choice===c.correct) {
         text="验证通过";
-        u.verified=this.now()+30*DAY;
+        const days=Number(this.env.VERIFIED_DAYS);
+        u.verified=this.now()+(Number.isInteger(days)&&days>=7&&days<=30?days:30)*DAY;
+        delete u.strikes;
+        delete u.cooldown;
         delete u.challenge;
         this.db.push({type:"answered",uid:u.uid,mid:x.mid});
       } else if(++c.fail>=3) {
-        text="请在五分钟后重试并重发消息。";
+        u.strikes=Math.min(4,(u.strikes||0)+1);
+        const minutes=[5,15,30,60][u.strikes-1];
+        text="请在 "+minutes+" 分钟后重试并重发消息。";
         expire(u);
-        u.cooldown=this.now()+300000;
+        u.cooldown=this.now()+minutes*60000;
       } else text="答案错误，请重试。";
     }
     if(!u.ban) this.db.push({type:"answerNotice",cb:x.cb,text});
@@ -176,10 +188,10 @@ export class Logic {
     switch(x.cmd) {
       case "/ban": u.ban=true; u.verified=0; break;
       case "/unban": u.ban=false; break;
-      case "/reset": u.verified=0; u.cooldown=0; break;
+      case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
         if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);
-        u.verified="trusted"; u.cooldown=0; break;
+        u.verified="trusted"; u.cooldown=0; delete u.strikes; break;
       case "/close":
       case "/open":
         u.closed=x.cmd==="/close";
@@ -220,6 +232,8 @@ export class Logic {
         if(!u || u.epoch!==x.epoch || u.thread!==x.thread || this.db.lookup(x.thread)!==u.uid) return;
         if(x.type==="topic") return [x.closed?"closeForumTopic":"reopenForumTopic",admin];
         if(u.ban || u.closed || (!x.actor && !trusted(u,this.now()))) return;
+        if (!Array.isArray(x.ids) || !x.ids.length || x.ids.length>10 ||
+            x.ids.some((id,i)=>!Number.isSafeInteger(id) || id<=0 || (i && id<=x.ids[i-1]))) return;
         const target=x.actor ? {chat_id:u.uid,from_chat_id:this.group} : {...admin,from_chat_id:u.uid};
         const plural=x.ids.length>1;
         const method=(x.actor?"copy":"forward")+(plural?"Messages":"Message");

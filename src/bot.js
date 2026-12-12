@@ -182,10 +182,15 @@ export class Engine extends Logic {
       if(x.type==="send") {
         const list=x.ids.length>1?r:[r];
         if(!Array.isArray(list) || list.length!==x.ids.length ||
+          new Set(list.map(item=>item?.message_id)).size!==list.length ||
           list.some(item=>!Number.isSafeInteger(item?.message_id) || item.message_id<=0))
           return this.fail(row,x,"partial");
-        if(!x.actor && x.ids.length===1 && (r.message_thread_id!==u.thread || r.chat?.id!==this.group)) {
-          if(r.chat?.id===this.group) db.push({type:"remove",mid:r.message_id});
+        // Telegram batch methods return MessageId only. Check any extra routing
+        // evidence when supplied, never infer a successful route from partial results.
+        if(!x.actor && list.some(item=>
+          ((x.ids.length===1 || item.chat!==undefined) && item.chat?.id!==this.group) ||
+          ((x.ids.length===1 || item.message_thread_id!==undefined) && item.message_thread_id!==u.thread))) {
+          for(const item of list) if(item.chat?.id===this.group) db.push({type:"remove",mid:item.message_id});
           this.lost(u); db.save(u);
           return this.fail(row,x,"misrouted");
         }

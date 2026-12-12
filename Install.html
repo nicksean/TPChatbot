@@ -24,13 +24,17 @@
 <textarea readonly id="badge" rows="3" aria-label="部署按钮 Markdown"></textarea></div>
 </section>
 <section><h2>02　配置运行时 Secrets</h2>
-<p>此安装包已按 Workers Free 配置。请选择免费账户，保留默认设置，只需填写 <code>BOT_TOKEN</code>、<code>SUPERGROUP_ID</code>、<code>ADMIN_IDS</code> 和 <code>WEBHOOK_SECRET</code>。请勿填写到 Build variables。</p>
-<button id="generate">本地生成 32 位随机十六进制密钥</button>
-<div id="out" hidden><label for="secret">请保存到密码管理器，同时用于 Worker 和 Telegram 注册</label><input id="secret" autocomplete="off" readonly></div>
+<p>此安装包已按 Workers Free 配置。请选择免费账户，保留默认设置，只需填写 <code>BOT_TOKEN</code>、<code>SUPERGROUP_ID</code>、<code>ADMIN_IDS</code>、<code>WEBHOOK_SECRET</code> 和 <code>SETUP_SECRET</code>。请勿填写到 Build variables。</p>
+<button id="generate">本地生成两把独立的 32 位随机十六进制密钥</button>
+<div id="out" hidden><label for="secret">WEBHOOK_SECRET · 消息认证，仅填入 Cloudflare</label><input id="secret" autocomplete="off" readonly>
+<label for="setup">SETUP_SECRET · 一次性安装，填入 Cloudflare 并保留至注册完成</label>
+<input id="setup" autocomplete="off" readonly>
+<p>请分别保存两把密钥。不要将它们填反或重复使用。</p></div>
 </section>
 <section><h2>03　在 Worker 网页一键注册</h2>
-<p>部署后，在 Cloudflare 的 Worker 概览点击 <b>Visit</b> 打开正式首页。确认接收地址为你的生产域名加 <code>/webhook</code>，粘贴上一步保存的 <code>WEBHOOK_SECRET</code>，点击 <b>一键注册 Webhook</b>。无需输入 Bot Token 或运行脚本。</p>
-<p>注册会替换该机器人的原有回调地址，保留待处理消息。看到“注册成功”后，私聊机器人并答题，再到管理群话题中测试回复。</p></section>
+<p>部署后，在 Cloudflare 的 Worker 概览点击 <b>Visit</b> 打开正式首页。确认接收地址为你的生产域名加 <code>/webhook</code>，在 60 秒内粘贴 <code>SETUP_SECRET</code>，点击 <b>一键注册 Webhook</b>。无需输入 Bot Token 或运行脚本。</p>
+<p>注册会替换该机器人的原有回调地址，保留待处理消息。注册成功后首页和 /setup 会自动返回 404。请私聊机器人并答题，再到管理群话题中测试回复。</p>
+<p>页面过期时请刷新。若注册结果不明，先测试收发。只有确需重新注册时，才在 Cloudflare 中更换独立的 SETUP_SECRET 并部署。每个 UTC 日最多确认一次注册。</p></section>
 <footer>此页不保存输入。关闭前请妥善保管生成的密钥。</footer>
 </main>
 <script>
@@ -46,7 +50,9 @@ el("repo").oninput=()=>{
  el("badge").value="[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)]("+url+")";
 };
 el("generate").onclick=()=>{
- el("secret").value=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
+ const generate=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
+ el("secret").value=generate();
+ do { el("setup").value=generate(); } while(el("setup").value===el("secret").value);
  el("out").hidden=false;
  el("generate").disabled=true;
 };

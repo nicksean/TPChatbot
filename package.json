@@ -15,7 +15,10 @@
         "description": "从 [BotFather](https://t.me/BotFather) 获取。仅填入此 Secret。"
       },
       "WEBHOOK_SECRET": {
-        "description": "使用安装助手生成 32 位随机十六进制密钥，保存一份供 Telegram 注册时使用。"
+        "description": "消息认证密钥，使用安装助手生成 32 位随机小写十六进制字符串。请勿填入注册网页。"
+      },
+      "SETUP_SECRET": {
+        "description": "独立的一次性安装密钥，使用安装助手另生成 32 位随机小写十六进制字符串，部署后在 Worker 首页输入。"
       },
       "ADMIN_IDS": {
         "description": "允许操作的 Telegram 用户数字 ID。多个 ID 用英文逗号分隔，不加空格。"

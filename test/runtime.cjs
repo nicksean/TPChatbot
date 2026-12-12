@@ -7,13 +7,13 @@ const {setTimeout:wait}=require("node:timers/promises");
 const calls=[];
 const origin="https://tpchatbot.example.workers.dev";
 async function main() {
-  const secret="X".repeat(40);
+  const secret="e".repeat(32), setup="b".repeat(32);
   const convert = require("miniflare").convertV4MiniflareOptions || (x=>x);
   const mf=new Miniflare(convert({
     modules:["worker.js",...require("node:fs").readdirSync("src").map(f=>"src/"+f)]
       .map(f=>({type:"ESModule",path:path.resolve(f)})),compatibilityDate:"2025-10-01",
     durableObjects:{BOT:{className:"BotState",useSQLite:true}},
-    bindings:{FREE_PLAN_CONFIRMED:"yes",ADMIN_IDS:"33",SUPERGROUP_ID:"-100123",WEBHOOK_SECRET:secret,
+    bindings:{FREE_PLAN_CONFIRMED:"yes",ADMIN_IDS:"33",SUPERGROUP_ID:"-100123",WEBHOOK_SECRET:secret,SETUP_SECRET:setup,
       BOT_TOKEN:"555:"+"A".repeat(30),LEGACY_MODE:"fresh"},
     outboundService:async req=>{
       const url=new URL(req.url);
@@ -32,13 +32,15 @@ async function main() {
     const setupPage=await mf.dispatchFetch(origin+"/");
     assert.equal(setupPage.status,200);
     const time=(await setupPage.text()).match(/const issued = "(\d+)"/)[1];
-    const proof=createHmac("sha256",secret).update("tpchatbot:register:v1|"+origin+"/webhook|"+time).digest("hex");
+    const proof=createHmac("sha256",setup).update("tpchatbot:register:v2|"+origin+"/webhook|"+time).digest("hex");
     const registered=await mf.dispatchFetch(origin+"/setup",{method:"POST",
       headers:{Origin:origin,"X-Setup-Time":time,"X-Setup-Proof":proof}});
     assert.equal(registered.status,200,await registered.text());
     assert.deepEqual(calls.map(c=>c[0]),["setWebhook","getWebhookInfo"]);
     assert.equal(calls[0][1].url,origin+"/webhook");
     assert.equal(calls[0][1].secret_token,secret);
+    assert.equal((await mf.dispatchFetch(origin+"/")).status,404);
+    assert.equal((await mf.dispatchFetch(origin+"/setup")).status,404);
     calls.length=0;
     console.log("PASS workerd: setup page, signed registration and Telegram URL confirmation");
     const send=(data,auth=secret)=>mf.dispatchFetch("https://test.invalid/webhook",{
@@ -54,7 +56,9 @@ async function main() {
     assert.equal(calls.length,1);
     const buttons=calls[0][1].reply_markup.inline_keyboard.flat();
     const q=(await import("../src/questions.js")).questions.find(q=>calls[0][1].text.includes(q.question));
-    const data=buttons.find(b=>b.text===q.correct_answer).callback_data;
+    const nums=calls[0][1].text.match(/(\d+) 加 (\d+)/);
+    const correct=q?.correct_answer??String(Number(nums[1])+Number(nums[2]));
+    const data=buttons.find(b=>b.text===correct).callback_data;
     assert.equal((await send({update_id:2,callback_query:{id:"9",data,from:a,
       message:{message_id:77,from:{id:555},chat}}})).status,200);
     for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessage");i++) await wait(50);
