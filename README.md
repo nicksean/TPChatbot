@@ -56,7 +56,7 @@
 1. 确认 Cloudflare 账户使用 **Workers Free**。如提示付费或升级，请停止。此项目使用一个名为 `BOT` 的 SQLite 型 DO 绑定，所有会话共用一个实例，D1 用量为零。
 2. 在 [@BotFather](https://t.me/BotFather) 创建新机器人，保存 Token。保留 Group Privacy，创建私密超级群并开启话题，将机器人设为管理员，授予管理话题所需的权限。仅邀请有权阅读私聊的工作人员。
 3. 在 Telegram 桌面版复制私密超级群内的消息链接。对于 `https://t.me/c/1234567890/…`，群 ID 是 `-1001234567890`。从可信的 Telegram 账号资料或本地数据导出中核实管理员个人数字 ID。群 ID 和个人 ID 不能混用。
-4. 使用安装助手在本地生成 32 位随机十六进制密钥（16 字节，128 比特），保存到密码管理器。第 3、4 步须使用同一把密钥。
+4. 使用安装助手或密码管理器生成 32 位随机十六进制密钥（16 字节，128 比特），保存到密码管理器。第 3、4 步须使用同一把密钥。
 
 ## 2　把源码连接到 Cloudflare
 
@@ -84,7 +84,7 @@
 
 1. 点击 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot)，核对来源为 `sgipro/TPChatbot`，选择自己的 GitHub 账户和 Workers Free 账户。
 2. Cloudflare 会复制模板并配置存储绑定。在部署表单中填写第 3 步的 4 个 Secrets。若未显示某个字段，部署后再到 Worker 设置中补齐。
-3. 从 [GitHub 下载源码](https://github.com/sgipro/TPChatbot/archive/refs/heads/main.zip) 并解压，使用随附的脚本完成第 4 步。请勿将密钥写入仓库。
+3. 部署成功后直接打开生产 Worker 首页，按第 4 步注册 Webhook。无需下载源码或安装命令行工具。
 
 ## 3　填写运行时 Secrets
 
@@ -101,7 +101,18 @@
 
 保存后确认 **Bindings** 中 `BOT` 指向 `BotState`，配置中的 `LEGACY_MODE` 保留默认 `fresh`。复制生产域名，例如 `https://tpchatbot.example.workers.dev`。
 
-## 4　注册 Telegram Webhook
+## 4　在 Worker 网页一键注册 Webhook
+
+1. 在 Cloudflare 的 Worker 概览点击 **Visit**，或打开正式地址，例如 `https://tpchatbot.example.workers.dev/`。也可访问同一域名的 `/setup`。请勿使用预览链接。
+2. 确认页面上的接收地址是自己的正式域名加 `/webhook`，粘贴第 3 步保存的 `WEBHOOK_SECRET`，点击 **一键注册 Webhook**。无需输入 Bot Token。
+3. 出现 **注册成功** 表示 Telegram 已接受注册并返回相同的回调地址。继续第 5 步测试收发。页面打开超过 5 分钟时，刷新后再提交。
+
+浏览器在本地用密钥生成短时签名。Worker 从运行时 Secrets 读取 Token 和密钥，向 Telegram 提交注册。仅打开网页不会更改配置。注册会替换该机器人的旧 Webhook，并保留待处理更新。
+
+**可选设置**　使用自定义域名时，添加 Worker 运行时变量 `WEBHOOK_ORIGIN`，值为完整的 HTTPS 来源（例如 `https://bot.example.com`，不带路径或末尾斜杠），然后从该地址打开网页。设置后仅此域名可用于网页注册。若需在注册完成后关闭网页，可将 `DISABLE_WEBHOOK_SETUP` 设为 `yes`，不影响 `/webhook` 接收消息。使用 Git 自动部署时，请将这些非敏感变量同步到 wrangler.toml 的 `[vars]`。
+
+<details>
+<summary>备用方式 · 仅在不使用网页时运行本地脚本</summary>
 
 在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
 
@@ -113,6 +124,8 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 已有 Node.js 24 的环境也可通过可信的密钥管理器向本地进程注入 `BOT_TOKEN`、`WEBHOOK_SECRET`、`WORKER_ORIGIN`，再运行 `node tools/register-webhook.mjs`。二选一即可。不要把密钥写入浏览器地址栏、README、终端命令或 GitHub。
 
+</details>
+
 ## 5　安装验收
 
 - 普通账号私聊机器人并发送一条测试消息。答题后，管理群应出现一个独立话题和一条转发。
@@ -122,7 +135,8 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 | 常见现象 | 先检查 |
 | --- | --- |
 | 构建失败 | 检查 Worker 名称、分支、根目录和 src 文件夹。选择 Worker 服务 |
-| 浏览器打开根地址显示 404 | 正常。仅接受发往 /webhook 的认证 POST 请求 |
+| 首页未显示注册页面 | 确认已发布含 `src/setup.js` 的版本，使用正式 HTTPS 地址，并检查 `DISABLE_WEBHOOK_SETUP` 和 `WEBHOOK_ORIGIN` |
+| 网页注册失败 | 核对运行时 Secrets，刷新页面后使用相同的 Webhook 密钥。若刚提交过，请等待至少 15 秒再试 |
 | Telegram 无响应 | 检查运行时 4 个 Secret、生产域名和绑定。403 优先检查两端密钥，503 检查配置和预算。修正后重新注册 |
 | 管理员不能回信 | 检查用户数字 ID、当前管理员角色、是否匿名发送及话题状态 |
 | 免费额度不足 | 暂停新增流量并检查 Dashboard。每日配额按 UTC 00:00 重置，存储空间不会每天重置 |
@@ -133,4 +147,4 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 ## 许可与来源
 
-TPChatbot 基于 [Telegram Private Chatbot](https://github.com/sgipro/telegram_private_chatbot) 开发，保留原作者的 [MIT 许可及版权声明](./LICENSE)。
+TPChatbot 基于 [Telegram Private Chatbot](https://github.com/jikssha/telegram_private_chatbot) 开发，保留原作者的 [MIT 许可及版权声明](./LICENSE)。
