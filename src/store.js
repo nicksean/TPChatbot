@@ -1,0 +1,133 @@
+export const DAY = 86400000;
+export class BudgetError extends Error {}
+export class QueueFull extends Error {}
+const encode = JSON.stringify;
+
+export class Store {
+  constructor(ctx,env,now) {
+    this.ctx=ctx;
+    this.sql=ctx.storage.sql;
+    this.now=now;
+    this.scope=env.BOT_TOKEN.split(":")[0]+":"+env.SUPERGROUP_ID+":"+env.LEGACY_MODE;
+    for (const ddl of [
+      "CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, scope TEXT, usage TEXT)",
+      "CREATE TABLE IF NOT EXISTS users (uid INTEGER PRIMARY KEY, thread INTEGER UNIQUE, data TEXT)",
+      "CREATE TABLE IF NOT EXISTS rates (id TEXT PRIMARY KEY, value REAL, stamp INTEGER)",
+      "CREATE INDEX IF NOT EXISTS rates_t ON rates(stamp)",
+      "CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY, sig TEXT UNIQUE, stamp INTEGER)",
+      "CREATE INDEX IF NOT EXISTS seen_t ON seen(stamp)",
+      "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, due INTEGER, born INTEGER, tries INTEGER, phase TEXT, data TEXT)",
+      "CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due)",
+      "CREATE INDEX IF NOT EXISTS tasks_old ON tasks(born) WHERE due IS NULL"
+    ]) this.sql.exec(ddl);
+    this.sql.exec("INSERT OR IGNORE INTO config VALUES (1,?, '{}')",this.scope);
+  }
+
+  run(sql,...args) {
+    const cursor=this.sql.exec(sql,...args);
+    const rows=cursor.toArray();
+    if(this.meter) {
+      this.meter.read+=cursor.rowsRead;
+      this.meter.write+=cursor.rowsWritten;
+    }
+    return rows[0];
+  }
+
+  // One serialized SQL accounting record per bot. Allow a reserve for draining and GC.
+  // These are local circuit breakers; only the provider enforces account-wide quotas.
+  tx(fn,ingress=false) {
+    return this.ctx.storage.transactionSync(()=>{
+      const cfg=this.run("SELECT * FROM config WHERE id=1");
+      if(cfg.scope!==this.scope) throw new Error("scope mismatch");
+      const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
+      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0});
+      const ratio=ingress ? 0.76 : 1;
+      if(m.write>=78000*ratio || m.read>=3000000*ratio ||
+        (ingress && (m.received>=2000 || m.api>=8000 || this.sql.databaseSize>256*1024*1024))) throw new BudgetError();
+      this.meter=m;
+      try {
+        const result=fn(m);
+        m.read+=2;
+        m.write+=2;
+        this.sql.exec("UPDATE config SET usage=? WHERE id=1",encode(m));
+        return result;
+      } finally { this.meter=null; }
+    });
+  }
+
+  // Token buckets with fractional refill, all updates in the same SQLite transaction.
+  take(key,capacity,period) {
+    const now=this.now();
+    const r=this.run("SELECT * FROM rates WHERE id=?",key);
+    const left=r ? Math.min(capacity,r.value+Math.max(0,now-r.stamp)*capacity/period) : capacity;
+    if(left<1) return false;
+    this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+      key,left-1,now);
+    return true;
+  }
+
+  admit(x) {
+    const sig=x.type==="answer" ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid;
+    // Avoid writes for duplicates and reject a configuration change before any lookup.
+    if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
+    if(this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig)) return "duplicate";
+    return this.tx(m=>{
+      if((m.pending||0)>=256) throw new BudgetError();
+      if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000)) return "limited";
+      if(!this.take("global",120,60000)) throw new BudgetError();
+      m.received++;
+      this.run("INSERT INTO seen VALUES(?,?,?)",x.update,sig,this.now());
+      this.push(x);
+      return "queued";
+    },true);
+  }
+
+  push(data,delay=0) {
+    const m=this.meter;
+    if((m.pending||0)>=320) throw new QueueFull();
+    m.pending=(m.pending||0)+1;
+    this.run("INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)",
+      this.now()+delay,this.now(),encode(data));
+  }
+  next() {
+    return this.run("SELECT * FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1");
+  }
+  finish(row, failure="") {
+    this.meter.pending--;
+    if(failure) {
+      // Retain only delivery references, never the callback, question or message body.
+      const {type,uid,ids,mid,thread,update,ticket}=JSON.parse(row.data);
+      this.run("UPDATE tasks SET due=NULL,phase=?,data=? WHERE id=?",failure,
+        encode({type,uid,ids,mid,thread,update,ticket}),row.id);
+      console.warn("delivery_"+failure, row.id);
+    } else this.run("DELETE FROM tasks WHERE id=?",row.id);
+  }
+  defer(row,ms,attempt=true) {
+    if(attempt && (row.tries>=3 || this.now()+ms-row.born>3600000)) {
+      this.finish(row,"exhausted");
+      return false;
+    }
+    this.run("UPDATE tasks SET due=?,tries=tries+?,phase='ready' WHERE id=?",
+      this.now()+ms,attempt?1:0,row.id);
+    return true;
+  }
+  user(uid) {
+    const row=this.run("SELECT data FROM users WHERE uid=?",uid);
+    return row && JSON.parse(row.data);
+  }
+  lookup(thread) {
+    return this.run("SELECT uid FROM users WHERE thread=?",thread)?.uid;
+  }
+  save(u) {
+    this.run("INSERT INTO users VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET thread=excluded.thread,data=excluded.data",
+      u.uid,u.thread||null,encode(u));
+  }
+  collect() {
+    const now=this.now();
+    this.tx(()=>{
+      this.run("DELETE FROM seen WHERE update_id IN (SELECT update_id FROM seen WHERE stamp<? ORDER BY stamp LIMIT 24)",now-2*DAY);
+      this.run("DELETE FROM rates WHERE rowid IN (SELECT rowid FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24)",now-DAY);
+      this.run("DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE due IS NULL AND born<? ORDER BY born LIMIT 16)",now-7*DAY);
+    });
+  }
+}

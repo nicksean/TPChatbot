@@ -1,0 +1,272 @@
+import {telegram} from "./edge.js";
+import {Store, BudgetError, QueueFull, DAY} from "./store.js";
+import {Logic} from "./logic.js";
+export {webhook} from "./edge.js";
+
+const response = status => new Response(null,{status});
+export class Engine extends Logic {
+  constructor(ctx,env,now=Date.now,api=telegram) {
+    super();
+    this.ctx=ctx;
+    this.env=env;
+    this.group=Number(env.SUPERGROUP_ID);
+    this.now=now;
+    this.api=api;
+    this.db=new Store(ctx,env,now);
+  }
+  async arm(at) {
+    const storage=this.ctx.storage;
+    const prior=await storage.getAlarm();
+    if(prior===null || prior>at) await storage.setAlarm(at);
+  }
+  async accept(x) {
+    try {
+      if(this.paused>this.now()) return response(503);
+      const status=this.db.admit(x);
+      if(status==="queued" || (status==="duplicate" && this.db.next())) {
+        await this.arm(this.now()+2000);
+        this.ctx.waitUntil(this.drain());
+      }
+      return response(200);
+    } catch(e) {
+      if(e instanceof BudgetError) this.paused=this.now()+5000;
+      return response(503);
+    }
+  }
+  async drain() {
+    if(this.running) return this.running;
+    this.running=this.pump().finally(()=>{ this.running=null; });
+    return this.running;
+  }
+  async pump() {
+    const db=this.db, start=this.now();
+    if(this.env.FREE_PLAN_CONFIRMED!=="yes" ||
+       db.run("SELECT scope FROM config WHERE id=1").scope!==db.scope) return;
+    let delay=0;
+    try {
+      if(!this.gc || start-this.gc>60000) { db.collect(); this.gc=start; }
+      for(let i=0;i<16 && this.now()-start<12000;i++) {
+        const row=db.next();
+        if(!row || row.due>this.now()) break;
+        // Arm a watchdog before network I/O. An interrupted write is never sent twice.
+        await this.arm(this.now()+20000);
+        try { await this.step(row); }
+        catch(e) {
+          if(!(e instanceof QueueFull)) throw e;
+          // Fan-out hit the safety cap. The transaction rolled back; don't
+          // leave the oldest task blocking every other queued operation.
+          db.tx(()=>{
+            const current=db.run("SELECT * FROM tasks WHERE id=?",row.id);
+            if(!current || current.due===null) return;
+            if(current.phase==="sending") {
+              const job=JSON.parse(current.data);
+              db.finish(current,"unknown");
+              if(job.type==="create") {
+                const u=db.user(job.uid);
+                if(u?.creating===job.ticket) {
+                  u.blockedUntil=this.now()+7*DAY;
+                  u.pending=[];
+                  db.save(u);
+                }
+              } else this.releaseClaim(job);
+            }
+            else {
+              db.finish(current,"capacity");
+              this.releaseClaim(JSON.parse(current.data));
+            }
+          });
+        }
+      }
+    } catch(e) {
+      if(e instanceof BudgetError) {
+        const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
+        delay=m.write>=78000 || m.read>=3000000 || m.api>=8000 ?
+          DAY-this.now()%DAY+1000 : 10000;
+      } else {
+        console.warn("worker_storage_error");
+        delay=15000;
+      }
+    }
+    const next=db.next();
+    if(next) await this.arm(Math.max(this.now()+Math.max(50,delay),next.due));
+  }
+  async call(method,body,write) {
+    const allowed=this.db.tx(m=>{
+      if(m.api>=8000) throw new BudgetError();
+      if(!this.db.take("out",24,1000)) return;
+      m.api++;
+      if(write) this.db.run("UPDATE tasks SET phase='sending' WHERE id=?",write.id);
+      return true;
+    });
+    if(!allowed) return {retry:1};
+    return this.api(this.env,method,body);
+  }
+  async role(uid) {
+    if(!this.env.ADMIN_IDS.split(",").includes(String(uid))) return {denied:true};
+    const r=await this.call("getChatMember",{chat_id:this.group,user_id:uid});
+    if(!r.ok) return r;
+    return {ok:r.result?.user?.id===uid && ["creator","administrator"].includes(r.result?.status)};
+  }
+  async step(row) {
+    const db=this.db,x=JSON.parse(row.data);
+    const fail=code=>db.tx(()=>this.fail(row,x,code));
+    const retry=seconds=>db.tx(()=>{
+      if(!db.defer(row,seconds*1000)) {
+        this.releaseClaim(x);
+        if(["send","create","quiz"].includes(x.type))
+          this.notify(x.actor?this.group:x.uid,"投递重试已停止，任务 "+row.id+"，请核对后重发。",x.actor?x.thread:undefined);
+      }
+    });
+    if(row.phase==="sending") return fail("unknown");
+    if(this.now()-row.born>DAY) return fail("expired");
+    const actor=x.type==="admin" ? x.uid : x.actor;
+    if(actor) {
+      const role=await this.role(actor);
+      if(role.retry || role.unknown) return retry(role.retry || 3);
+      if(!role.ok) return fail("denied");
+    }
+    if(x.type==="admin" && x.cmd==="/cleanup") return this.cleanup(row,x);
+    if(x.type==="admin" && x.cmd==="/recover") return this.recover(row,x);
+    if(["answer","private","admin"].includes(x.type)) {
+      let u;
+      try { u=await this.load(x.uid,x.thread); }
+      catch { return retry(5); }
+      if(!u) return fail("unmapped");
+      db.tx(()=>{
+        db.finish(row);
+        if(x.type==="private") this.incoming(u,x);
+        else if(x.type==="answer") this.answer(u,x);
+        else this.manage(u,x);
+        db.save(u);
+      });
+      return;
+    }
+    const u=db.user(x.uid || x.chat || 0);
+    if(x.type==="flush") {
+      db.tx(()=>{
+        db.finish(row);
+        const a=u?.albums[x.k];
+        if(!a || u.epoch!==x.epoch) return;
+        delete u.albums[x.k];
+        db.save(u);
+        db.push({...x,type:"send",ids:a.ids.sort((a,b)=>a-b)});
+      });
+      return;
+    }
+    const plan=this.plan(x,u);
+    if(!plan) return fail("cancelled");
+    const result=await this.call(...plan,row);
+    if(result.retry) return retry(result.retry);
+    db.tx(()=>{
+      if(!result.ok) {
+        if(result.missing && u && x.thread===u.thread && !x.actor && x.type==="send") {
+          this.lost(u); db.save(u);
+        }
+        this.fail(row,x,result.unknown?"unknown":"failed");
+        return;
+      }
+      const r=result.result;
+      if(x.type==="quiz") {
+        if(!Number.isSafeInteger(r?.message_id) || r.message_id<=0) return this.fail(row,x,"unknown");
+        u.challenge.mid=r.message_id;
+        db.save(u);
+      }
+      if(x.type==="create") {
+        const t=r?.message_thread_id;
+        if(!Number.isSafeInteger(t)||t<=1||db.lookup(t)) return this.fail(row,x,"unknown");
+        u.thread=t;
+        delete u.creating;
+        this.release(u);
+        db.save(u);
+      }
+      if(x.type==="send") {
+        const list=x.ids.length>1?r:[r];
+        if(!Array.isArray(list) || list.length!==x.ids.length ||
+          list.some(item=>!Number.isSafeInteger(item?.message_id) || item.message_id<=0))
+          return this.fail(row,x,"partial");
+        if(!x.actor && x.ids.length===1 && (r.message_thread_id!==u.thread || r.chat?.id!==this.group)) {
+          if(r.chat?.id===this.group) db.push({type:"remove",mid:r.message_id});
+          this.lost(u); db.save(u);
+          return this.fail(row,x,"misrouted");
+        }
+      }
+      db.finish(row);
+    });
+  }
+
+  releaseClaim(x) {
+    const db=this.db;
+    if(!["create","quiz","flush"].includes(x.type)) return;
+    const u=db.user(x.uid);
+    if(!u) return;
+    if(x.type==="create" && u.creating===x.ticket) delete u.creating;
+    if(x.type==="quiz" && u.challenge?.token===x.token) delete u.challenge;
+    if(x.type==="flush") delete u.albums[x.k];
+    db.save(u);
+  }
+  fail(row,x,reason) {
+    this.db.finish(row,reason);
+    // Don't treat an ambiguous create as safe to repeat. The ticket is the topic suffix.
+    if(reason!=="unknown" || x.type!=="create") this.releaseClaim(x);
+    else {
+      const u=this.db.user(x.uid);
+      if(u?.creating===x.ticket) {
+        u.blockedUntil=this.now()+7*DAY;
+        u.pending=[];
+        this.db.save(u);
+        this.notify(this.group,"建话题结果不明，任务 "+row.id+"。请核对并处置未关联话题「会话 "+
+          x.ticket.slice(0,10)+"」，再在 General 用 /recover "+row.id+" 重置。");
+      }
+    }
+    if(reason!=="cancelled" && reason!=="denied" && ["send","create","quiz"].includes(x.type)) {
+      this.notify(x.actor?this.group:x.uid,"未能确认投递，请联系管理员核对。任务 "+row.id,x.actor?x.thread:undefined);
+    }
+  }
+
+  // Authorized, single-use reset. Do not guess the destination or resend old IDs.
+  recover(row,x) {
+    const db=this.db;
+    db.tx(()=>{
+      db.finish(row);
+      const record=db.run("SELECT data FROM tasks WHERE id=? AND phase='unknown'",x.task);
+      const task=record && JSON.parse(record.data);
+      const u=task?.type==="create" && db.user(task.uid);
+      if(!u || u.thread || !u.creating || u.creating!==task.ticket) {
+        return this.notify(this.group,"没有匹配的待核对任务。");
+      }
+      delete u.creating;
+      delete u.blockedUntil;
+      db.run("DELETE FROM tasks WHERE id=?",x.task);
+      this.lost(u);
+      db.save(u);
+      this.notify(this.group,"任务已重置，未重放消息。");
+    });
+  }
+
+  // A bounded maintenance command. One indexed row per invocation, with a cursor.
+  // No test messages or automatic deletion on ambiguous Telegram errors.
+  async cleanup(row,x) {
+    const db=this.db;
+    const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
+    const target=db.run("SELECT uid,thread FROM users WHERE uid>? ORDER BY uid LIMIT 1",m.cursor||0);
+    let probe;
+    if(target?.thread) {
+      probe=await this.call("sendChatAction",{chat_id:this.group,message_thread_id:target.thread,action:"typing"});
+      if(probe.retry) return db.tx(()=>db.defer(row,probe.retry*1000));
+    }
+    db.tx(budget=>{
+      db.finish(row);
+      budget.cursor=target?.uid||0;
+      let text=target?"本次检查 1 条，未清除。再次执行可继续。":"已完成一轮检查。";
+      if(probe?.missing) {
+        const u=db.user(target.uid);
+        if(u?.thread===target.thread) {
+          this.lost(u);
+          db.save(u);
+          text="已重置 1 条失效映射，保留封禁记录。";
+        }
+      }
+      this.notify(this.group,text,x.thread||undefined);
+    });
+  }
+}

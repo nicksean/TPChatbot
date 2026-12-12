@@ -1,0 +1,229 @@
+import {questions} from "./questions.js";
+import {DAY} from "./store.js";
+
+const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+const token = () => crypto.randomUUID().replaceAll("-","");
+const fresh = uid => ({uid,thread:null,epoch:1,verified:0,closed:false,ban:false,albums:{},pending:[]});
+const trusted = (u,now) => u.verified==="trusted" || u.verified>now;
+const expire = (u) => {
+  u.epoch++;
+  u.pending=[];
+  u.albums={};
+  delete u.challenge;
+};
+
+export class Logic {
+  // Import only a frozen, dedicated KV namespace. Never refresh an imported row.
+  async load(uid,thread) {
+    const db=this.db, kv=this.env.TOPIC_MAP, legacy=this.env.LEGACY_MODE==="import";
+    if(thread) {
+      uid=db.lookup(thread);
+      if(!uid && legacy) {
+        const back=await kv.get("thread:"+thread);
+        if(!back) return;
+        uid=Number(back);
+        if(!Number.isSafeInteger(uid)||uid<=0) throw new Error("legacy");
+      }
+      if(!uid) return;
+    }
+    let u=db.user(uid);
+    if(!u) {
+      u=fresh(uid);
+      if(legacy) {
+        const [raw,ban,verified,recheck]=await Promise.all(["user:","banned:","verified:","needs_verify:"].map(k=>kv.get(k+uid)));
+        u.ban=!!ban;
+        // TTL of an old verification cannot be inferred from its value.
+        if(verified==="trusted" && !recheck) u.verified="trusted";
+        if(raw!==null) {
+          const rec=JSON.parse(raw), t=Number(rec.thread_id);
+          if(!Number.isSafeInteger(t)||t<=1 || (await kv.get("thread:"+t))!==String(uid) ||
+             (rec.closed!==undefined && typeof rec.closed!=="boolean")) throw new Error("mapping");
+          u.thread=t;
+          u.closed=!!rec.closed;
+        }
+      }
+    }
+    if(thread && u.thread!==thread) return;
+    return u;
+  }
+
+  notify(chat,text,thread) {
+    this.db.push({type:"notice",chat,text,thread});
+  }
+
+  challenge(u) {
+    const db=this.db, now=this.now();
+    if(u.challenge?.until>now || u.cooldown>now) return;
+    if(!db.take("quiz:"+u.uid,3,300000)) return;
+    const q=questions[random(questions.length)];
+    const opts=[q.correct_answer,...q.incorrect_answers];
+    for(let i=opts.length-1;i>0;i--) {
+      const j=random(i+1);
+      [opts[i],opts[j]]=[opts[j],opts[i]];
+    }
+    u.challenge={token:token(),until:now+300000,fail:0,correct:opts.indexOf(q.correct_answer)};
+    db.push({type:"quiz",uid:u.uid,token:u.challenge.token,question:q.question,opts});
+  }
+
+  incoming(u,x) {
+    const db=this.db, now=this.now();
+    if(u.ban) return;
+    if(u.closed) {
+      if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,"当前对话已关闭。");
+      return;
+    }
+    if(!trusted(u,now) && u.challenge && u.challenge.until<=now) expire(u);
+    if(u.blockedUntil) {
+      if(now<u.blockedUntil) {
+        if(db.take("blocked:"+u.uid,1,60000)) this.notify(u.uid,"正在核对话题，请稍后重发。");
+        return;
+      }
+      delete u.creating;
+      delete u.blockedUntil;
+      expire(u);
+      u.verified=0;
+    }
+    if(u.cooldown>now) return;
+    if(!x.start) {
+      if(u.pending.length>=10) {
+        if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，请稍后重发。");
+        return;
+      }
+      u.pending.push({mid:x.mid,group:x.group});
+    }
+    if(!trusted(u,now)) return this.challenge(u);
+    if(x.start) this.notify(u.uid,"验证有效，可以发送消息。");
+    this.release(u);
+  }
+
+  answer(u,x) {
+    const c=u.challenge;
+    let text="验证无效或已过期，请重发消息。";
+    if(!u.ban && !u.closed && c && c.token===x.token && c.mid===x.mid && c.until>this.now()) {
+      if(x.choice===c.correct) {
+        text="验证通过";
+        u.verified=this.now()+30*DAY;
+        delete u.challenge;
+        this.db.push({type:"answered",uid:u.uid,mid:x.mid});
+      } else if(++c.fail>=3) {
+        text="请在五分钟后重试并重发消息。";
+        expire(u);
+        u.cooldown=this.now()+300000;
+      } else text="答案错误，请重试。";
+    }
+    if(!u.ban) this.db.push({type:"answerNotice",cb:x.cb,text});
+    if(text==="验证通过") this.release(u);
+  }
+
+  release(u) {
+    if(!u.pending.length || u.closed || u.ban || !trusted(u,this.now())) return;
+    if(!u.thread) {
+      if(!u.creating) {
+        u.creating=token();
+        this.db.push({type:"create",uid:u.uid,ticket:u.creating});
+      }
+      return;
+    }
+    for(const item of u.pending) this.route(u,item);
+    u.pending=[];
+  }
+
+  // Group identifiers are local to a source chat. Grouped messages are forwarded
+  // by ID via Telegram's native batch methods; never reconstruct a file payload.
+  route(u,{mid,group},actor=0) {
+    const job={uid:u.uid,epoch:u.epoch,thread:u.thread,actor};
+    if(!group) return this.db.push({...job,type:"send",ids:[mid]});
+    const k=JSON.stringify([actor?this.group:u.uid,actor?u.thread:0,actor,group,u.epoch]);
+    let album=u.albums[k];
+    if(!album) {
+      if(Object.keys(u.albums).length>=10) {
+        this.db.push({...job,type:"send",ids:[mid]});
+        return;
+      }
+      album=u.albums[k]={ids:[],until:this.now()+2000};
+      this.db.push({...job,type:"flush",k},2000);
+    }
+    if(!album.ids.includes(mid)) album.ids.push(mid);
+    if(album.ids.length===10) {
+      this.db.push({...job,type:"send",ids:album.ids.sort((a,b)=>a-b)});
+      delete u.albums[k];
+    }
+  }
+
+  manage(u,x) {
+    const db=this.db;
+    if(x.event) {
+      if(x.mid>(u.lastControl||0)) {
+        u.lastControl=x.mid;
+        u.closed=x.event==="closed";
+        expire(u);
+      }
+      return;
+    }
+    if(!x.cmd) {
+      if(!u.ban && !u.closed && x.mid>(u.lastControl||0)) this.route(u,x,x.uid);
+      return;
+    }
+    if(x.cmd==="/info") {
+      this.notify(this.group,"UID "+u.uid+" · 话题 "+u.thread+
+        (u.ban?" · 已封禁":"")+(u.closed?" · 已关闭":"")+
+        (u.verified==="trusted"?" · 永久信任":trusted(u,this.now())?" · 已验证":" · 未验证"),u.thread);
+      return;
+    }
+    if(x.mid<=(u.lastControl||0)) return;
+    u.lastControl=x.mid;
+    expire(u);
+    switch(x.cmd) {
+      case "/ban": u.ban=true; u.verified=0; break;
+      case "/unban": u.ban=false; break;
+      case "/reset": u.verified=0; u.cooldown=0; break;
+      case "/trust":
+        if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);
+        u.verified="trusted"; u.cooldown=0; break;
+      case "/close":
+      case "/open":
+        u.closed=x.cmd==="/close";
+        db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,closed:u.closed});
+        break;
+      default: throw new Error("command");
+    }
+    this.notify(this.group,"本地状态已更新 "+x.cmd,u.thread);
+  }
+
+  lost(u) {
+    expire(u);
+    u.thread=null;
+    u.verified=0;
+    delete u.creating;
+    if(!u.ban) this.notify(u.uid,"原话题不可用，请重新发送消息并验证。");
+  }
+
+  plan(x,u) {
+    const thread=x.thread ? {message_thread_id:x.thread} : {};
+    const admin={chat_id:this.group,...thread};
+    switch(x.type) {
+      case "notice":
+        if(x.chat!==this.group && u?.ban) return;
+        return ["sendMessage",{chat_id:x.chat,...thread,text:x.text}];
+      case "remove": return ["deleteMessage",{chat_id:this.group,message_id:x.mid}];
+      case "answerNotice": return ["answerCallbackQuery",{callback_query_id:x.cb,text:x.text}];
+      case "answered": return ["editMessageText",{chat_id:x.uid,message_id:x.mid,text:"验证通过。"}];
+      case "quiz":
+        if(!u || u.ban || u.closed || u.challenge?.token!==x.token || u.challenge.until<=this.now()) return;
+        return ["sendMessage",{chat_id:x.uid,text:"请选择正确答案\n"+x.question,
+          reply_markup:{inline_keyboard:x.opts.map((text,i)=>[{text,callback_data:"v:"+x.token+":"+i}])}}];
+      case "create":
+        if(!u || u.thread || u.creating!==x.ticket || u.ban || u.closed || !trusted(u,this.now())) return;
+        return ["createForumTopic",{chat_id:this.group,name:"会话 "+x.ticket.slice(0,10)}];
+      case "topic":
+      case "send":
+        if(!u || u.epoch!==x.epoch || u.thread!==x.thread || this.db.lookup(x.thread)!==u.uid) return;
+        if(x.type==="topic") return [x.closed?"closeForumTopic":"reopenForumTopic",admin];
+        if(u.ban || u.closed || (!x.actor && !trusted(u,this.now()))) return;
+        const target=x.actor ? {chat_id:u.uid,from_chat_id:this.group} : {...admin,from_chat_id:u.uid};
+        const plural=x.ids.length>1;
+        const method=(x.actor?"copy":"forward")+(plural?"Messages":"Message");
+        return [method,{...target,...(plural?{message_ids:x.ids}:{message_id:x.ids[0]})}];
+    }
+  }
+}
