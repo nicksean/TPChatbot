@@ -1,9 +1,11 @@
 // Optional smoke test. Uses the local Workers runtime with all outbound traffic mocked.
 const {Miniflare} = require("miniflare");
+const {createHmac} = require("node:crypto");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const {setTimeout:wait}=require("node:timers/promises");
 const calls=[];
+const origin="https://tpchatbot.example.workers.dev";
 async function main() {
   const secret="X".repeat(40);
   const convert = require("miniflare").convertV4MiniflareOptions || (x=>x);
@@ -18,13 +20,27 @@ async function main() {
       assert.equal(url.origin,"https://api.telegram.org");
       const method=url.pathname.split("/").pop();
       calls.push([method,await req.json()]);
-      const result=method==="forwardMessages"?[{message_id:81},{message_id:82}]:
+      const result=method==="setWebhook"?true:
+        method==="getWebhookInfo"?{url:origin+"/webhook"}:
+        method==="forwardMessages"?[{message_id:81},{message_id:82}]:
         method==="createForumTopic"?{message_thread_id:32}:
         {message_id:77,message_thread_id:32,chat:{id:-100123}};
       return Response.json({ok:true,result});
     }
   }));
   try {
+    const setupPage=await mf.dispatchFetch(origin+"/");
+    assert.equal(setupPage.status,200);
+    const time=(await setupPage.text()).match(/const issued = "(\d+)"/)[1];
+    const proof=createHmac("sha256",secret).update("tpchatbot:register:v1|"+origin+"/webhook|"+time).digest("hex");
+    const registered=await mf.dispatchFetch(origin+"/setup",{method:"POST",
+      headers:{Origin:origin,"X-Setup-Time":time,"X-Setup-Proof":proof}});
+    assert.equal(registered.status,200,await registered.text());
+    assert.deepEqual(calls.map(c=>c[0]),["setWebhook","getWebhookInfo"]);
+    assert.equal(calls[0][1].url,origin+"/webhook");
+    assert.equal(calls[0][1].secret_token,secret);
+    calls.length=0;
+    console.log("PASS workerd: setup page, signed registration and Telegram URL confirmation");
     const send=(data,auth=secret)=>mf.dispatchFetch("https://test.invalid/webhook",{
       method:"POST",headers:{"content-type":"application/json","x-telegram-bot-api-secret-token":auth},
       body:JSON.stringify(data)

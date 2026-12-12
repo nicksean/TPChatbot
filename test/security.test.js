@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { Engine,webhook } from "../src/bot.js";
 import { telegram } from "../src/edge.js";
 import { DAY } from "../src/store.js";
+import { runInNewContext } from "node:vm";
+import { createHmac } from "node:crypto";
 
 function rig(legacy=false) {
   const raw=new DatabaseSync(":memory:");
@@ -266,4 +268,101 @@ test("outbound origin pinned and redirect rejected",async t=>{
     assert.equal(opts.redirect,"manual");return new Response(null,{status:302});
   });
   assert.deepEqual(await telegram(h.env,"sendMessage",{}),{blocked:true});
+});
+
+const origin="https://tpchatbot.example.workers.dev";
+function setupRequest(env, opts={}) {
+  const time=String(opts.time??Date.now());
+  const target=(opts.signOrigin??origin)+"/webhook";
+  const proof=createHmac("sha256",opts.secret??env.WEBHOOK_SECRET)
+    .update("tpchatbot:register:v1|"+target+"|"+time).digest("hex");
+  return webhook(new Request((opts.host??origin)+(opts.path??"/setup"),{
+    method:"POST",body:opts.body,headers:{Origin:opts.origin??origin,"X-Setup-Time":time,
+      "X-Setup-Proof":proof,"X-Forwarded-Host":"unrelated.invalid"}}),env);
+}
+
+test("setup GET is read-only, no secrets, no caching or framing",async t=>{
+  const h=rig();const f=t.mock.method(globalThis,"fetch",async()=>{throw Error("unexpected");});
+  for (const path of ["/","/setup"]) {
+    const r=await webhook(new Request(origin+path),h.env);
+    assert.equal(r.status,200);
+    assert.match(r.headers.get("content-security-policy"),/frame-ancestors 'none'/);
+    assert.equal(r.headers.get("cache-control"),"no-store");
+    const html=await r.text();
+    assert.ok(html.includes(origin+"/webhook"));
+    assert.ok(!html.includes(h.env.BOT_TOKEN) && !html.includes(h.env.WEBHOOK_SECRET));
+  }
+  assert.equal(f.mock.callCount(),0);
+  assert.equal(h.stubCalls,0);
+});
+
+test("setup rejects missing credentials, wrong origin, expired proof and custom payloads",async t=>{
+  const h=rig();const f=t.mock.method(globalThis,"fetch",async()=>{throw Error("unexpected");});
+  assert.equal((await webhook(new Request(origin+"/setup",{method:"POST"}),h.env)).status,403);
+  for(const v of [{origin:"https://unrelated.invalid"},{time:Date.now()-310000},
+      {time:Date.now()+300000},{secret:"a".repeat(32)},{body:"data"},{signOrigin:"https://other.example.workers.dev"}]) {
+    assert.equal((await setupRequest(h.env,v)).status,403);
+  }
+  assert.equal((await setupRequest(h.env,{path:"/setup?url=test"})).status,400);
+  assert.equal(f.mock.callCount(),0);
+});
+
+test("setup only allows production HTTPS or the pinned custom origin, supports shutdown",async()=>{
+  const h=rig();
+  const get=async base=>(await webhook(new Request(base+"/setup"),h.env)).status;
+  for(const host of ["http://tpchatbot.example.workers.dev","https://preview--tpchatbot.example.workers.dev",
+    "https://example.invalid","https://tpchatbot.example.workers.dev:8443"]) assert.equal(await get(host),400);
+  h.env.WEBHOOK_ORIGIN="https://service.example.org";
+  assert.equal(await get(origin),400);assert.equal(await get(h.env.WEBHOOK_ORIGIN),200);
+  h.env.DISABLE_WEBHOOK_SETUP="yes";assert.equal(await get(h.env.WEBHOOK_ORIGIN),404);
+  delete h.env.DISABLE_WEBHOOK_SETUP;delete h.env.BOT_TOKEN;
+  assert.equal(await get(h.env.WEBHOOK_ORIGIN),503);
+});
+
+test("actual page button signs locally, registers only the displayed URL, verifies Telegram and throttles repeats",async t=>{
+  const h=rig(),calls=[];
+  h.env.WEBHOOK_SECRET="1234567890abcdef".repeat(2);
+  t.mock.method(globalThis,"fetch",async(url,options)=>{
+    assert.equal(new URL(url).origin,"https://api.telegram.org");
+    const method=url.split("/").pop();
+    calls.push([method,JSON.parse(options.body)]);
+    return Response.json({ok:true,result:method==="setWebhook"?true:{url:origin+"/webhook"}});
+  });
+  const html=await (await webhook(new Request(origin+"/"),h.env)).text();
+  const nodes={target:{textContent:html.match(/<code id="target">([^<]+)</)[1]},
+    register:{},secret:{value:h.env.WEBHOOK_SECRET},result:{}};
+  const browserFetch=async (path,init)=>{
+    assert.equal(path,"/setup");
+    assert.ok(!JSON.stringify(init).includes(h.env.WEBHOOK_SECRET));
+    assert.equal(init.method,"POST");
+    return webhook(new Request(origin+path,{...init,headers:{...init.headers,Origin:origin}}),h.env);
+  };
+  runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1],
+    {document:{getElementById:id=>nodes[id]},crypto:globalThis.crypto,TextEncoder,fetch:browserFetch});
+  await Promise.all([nodes.register.onclick(),nodes.register.onclick()]);
+  assert.equal(nodes.secret.value,"");
+  assert.equal(nodes.register.textContent,"注册成功");
+  assert.deepEqual(calls,[["setWebhook",{url:origin+"/webhook",secret_token:h.env.WEBHOOK_SECRET,
+    allowed_updates:["message","callback_query"],drop_pending_updates:false,max_connections:4}],["getWebhookInfo",{}]]);
+  assert.equal((await setupRequest(h.env)).status,429);
+  assert.equal(calls.length,2);
+});
+
+test("setup never reports success on error, Telegram throttling or mismatched callback URL",async t=>{
+  const h=rig();let now=Date.now()+60000;
+  t.mock.method(Date,"now",()=>now);
+  let response;
+  t.mock.method(globalThis,"fetch",async url=>url.endsWith("/getWebhookInfo")?
+    Response.json({ok:true,result:{url:"https://other.invalid/webhook"}}):response());
+  for (const [status,handler] of [
+    [502,()=>Response.json({ok:true,result:true})],
+    [502,()=>Response.json({ok:false,description:h.env.BOT_TOKEN},{status:400})],
+    [429,()=>Response.json({ok:false,error_code:429},{status:429})],
+    [502,()=>{throw Error("timeout");}]
+  ]) {
+    now+=20000;response=handler;
+    const result=await setupRequest(h.env);
+    assert.equal(result.status,status);
+    assert.ok(!(await result.text()).includes(h.env.BOT_TOKEN));
+  }
 });
