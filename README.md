@@ -2,9 +2,19 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot)
 
-这是一款基于 Cloudflare Workers 的 Telegram 双向私聊机器人，适合个人收件、客服咨询和用户反馈。用户直接私聊机器人，管理员在一个私密群里按话题回复，无需向用户公开个人联系方式。
+**TPChatbot 是一款适合个人收件、客服咨询和反馈收集的 Telegram 双向私聊机器人。** 用户私聊机器人，管理员在私密管理群中按话题回复。每位用户对应一个独立话题，管理员无需公开个人联系方式。
 
-[核心功能](#核心功能) · [管理员指令](#管理员指令) · [GitHub 一键连接部署](#github-一键连接部署)
+支持文字、图片、语音、文件与相册。机器人在 Cloudflare Workers 上完成答题验证、权限检查和消息转发，无需接入第三方大模型。全新安装使用 **Workers Free 和一个 SQLite 型 Durable Object（DO）**，无需 D1、KV 或自建服务器。
+
+[开始安装](#github-一键连接部署) · [安装验收](#安装验收) · [常见问题](#常见问题) · [管理员指令](#管理员指令) · [用量与隐私](#用量与隐私)
+
+## 近期更新
+
+| 提交 | 使用上的变化 |
+| --- | --- |
+| [6ff3fd8](https://github.com/sgipro/TPChatbot/commit/6ff3fd854cafd60dbbe6ef2b422792482dec674f) | 管理员可在 General 发送 `/usage` 查询用量。Worker 缓存个人限流等待时间，常规消息减少中间任务和重复写入。 |
+| [644e08e](https://github.com/sgipro/TPChatbot/commit/644e08ec666360fdc30fdfb6869f7adf264b9f62) | 队列清空后取消闹钟，异常任务分开处理。遇到限流按指定时间重试，结果不明的发送不会自动重放。 |
+| [fed8b71](https://github.com/sgipro/TPChatbot/commit/fed8b713b12cc55eea65ed6e0c52ad68c15adb42) | 网页注册改用独立的 `SETUP_SECRET`，核对成功后自动关闭入口。答题失败后逐级延长等待时间。 |
 
 ## 核心功能
 
@@ -19,6 +29,151 @@
 | 消息去重与恢复 | 机器人识别重复更新，遇到 Telegram 限流时按指定时间重试。发送结果不明时暂停自动重发，避免重复投递。 |
 
 > **话题用于整理会话。** 能查看管理群话题的成员也能看到其中的私聊内容，请只邀请有权处理消息的人员。
+
+## GitHub 一键连接部署
+
+以下步骤用于**全新安装**。准备好 Telegram、GitHub 和 Cloudflare 账号。先确认目标账户使用 **Workers Free**。若提示升级付费套餐，请暂停并检查账户及资源类型。
+
+| 阶段 | 在哪里操作 | 完成标志 |
+| --- | --- | --- |
+| [1. 准备机器人和管理群](#准备机器人和管理群) | Telegram | 已取得 Token、管理群 ID 和管理员个人 ID |
+| [2. 生成两把密钥](#生成两把密钥) | 本地安装助手 | 已分别保存消息密钥和安装密钥 |
+| [3. 部署 Worker](#部署-worker) | Cloudflare 与 GitHub | 生产部署成功，已配置 5 个 Secrets 和 `BOT` 绑定 |
+| [4. 一键注册 Webhook](#一键注册-webhook) | 自己的 Worker 首页 | 显示注册成功，再次打开首页返回 404 |
+| [5. 验收](#安装验收) | Telegram | 私聊消息进入话题，话题回复能送回私聊 |
+
+### 准备机器人和管理群
+
+**创建机器人**
+
+1. 在 Telegram 打开官方 [@BotFather](https://t.me/BotFather)，发送 `/newbot`。按提示输入显示名称和以 `bot` 结尾的可用用户名。
+2. 保存完整的 `BOT_TOKEN`，包括中间的英文冒号。记录机器人用户名，稍后用它添加群成员和打开私聊。请勿把 Token 发给其他机器人或写入网址。
+3. 创建私密超级群，在群设置中开启 **Topics（话题）**。将新机器人加入群并提升为管理员，授予 **Manage Topics（管理话题）** 权限，确认它可以发消息。保留 BotFather 的 Group Privacy。
+4. 把需要回复用户的人设为群管理员，关闭匿名发言，使用个人身份发送消息。群成员可以看到群内转发的内容，邀请前请核对权限。
+
+**取得两个不同的数字 ID**
+
+| 字段 | 操作 | 示例 |
+| --- | --- | --- |
+| `SUPERGROUP_ID` | 在私密管理群发一条普通消息，右键或长按该消息，选择「复制消息链接」。取 `t.me/c/` 后第一段数字，按下方方法换算 | 链接 `https://t.me/c/1234567890/42/76` 对应 `-1001234567890` |
+| `ADMIN_IDS` | 每位管理员在 Telegram Desktop 打开 **设置 → 高级 → 导出 Telegram 数据**，选择个人信息，格式选 JSON。用本地文本编辑器打开 `result.json`，在 `personal_information` 下找到 `user_id` | 一人填 `123456789`，多人填 `123456789,987654321` |
+
+群 ID 换算公式为 `-(1000000000000 + 第一段数字)`。不要取话题号或消息号。若已取得以 `-100` 开头的 Bot API 群 ID，直接使用。管理员 ID 为正整数，不填用户名、手机号或机器人的 ID。导出的文件包含个人资料，只在本机查看。
+
+参考 [创建 Telegram 机器人](https://core.telegram.org/bots/tutorial)、[管理话题权限](https://core.telegram.org/bots/api#createforumtopic)、[群 ID 换算](https://core.telegram.org/api/bots/ids)和 [Telegram 导出字段](https://core.telegram.org/import-export)。
+
+### 生成两把密钥
+
+1. 在本仓库点击 **Code → Download ZIP**，解压后用浏览器打开根目录的 [Install.html](./Install.html)。GitHub 文件预览只显示源码。已有可信的密码管理器也可以直接生成密钥，跳过下载。
+2. 点击 **本地生成两把独立的 32 位随机十六进制密钥**。每把使用 16 字节随机数，只含 `0–9` 和 `a–f`。按字段名分别保存，关闭页面前确认已保存。
+3. 对照下表备齐 5 个值。所有示例仅说明格式，部署时换成自己的值。不要在 GitHub 仓库、构建变量或 `.env.example` 中填写真实值。
+
+| Cloudflare 运行时 Secret | 填什么 | 部署后还要在哪里输入 |
+| --- | --- | --- |
+| `BOT_TOKEN` | BotFather 签发的完整 Token，不加 `bot` 前缀 | 无 |
+| `SUPERGROUP_ID` | 管理超级群的负数 ID | 无 |
+| `ADMIN_IDS` | 管理员个人数字 ID，逗号用英文且不留空格 | 无 |
+| `WEBHOOK_SECRET` | 第一把密钥，用于验证 Telegram 发来的请求 | 无，Worker 注册时自动交给 Telegram |
+| `SETUP_SECRET` | 第二把密钥，必须与第一把不同 | 仅在自己部署的 Worker 注册页输入 |
+
+> **两个页面用途不同。** 本地 `Install.html` 用于生成密钥及打开部署入口。部署后的 Worker 首页用于注册 Webhook。两个页面都不需要输入 Bot Token。
+
+### 部署 Worker
+
+**路径 A · 从公开模板一键部署（推荐）**
+
+1. 点击 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot)，确认来源仓库是 `sgipro/TPChatbot`。登录 Cloudflare，选择目标免费账户。
+2. 在部署表单选择 GitHub。首次连接时完成 GitHub 授权，选定用于保存副本的个人账号或组织。填写可用的仓库名，自己使用时建议选私有。**这个仓库是你的独立副本**，上游仓库后续提交不会自动同步到副本。
+3. Worker 名称建议保留 `tpchatbot`。核对存储资源为 `BOT`，非敏感变量 `FREE_PLAN_CONFIRMED=yes`、`LEGACY_MODE=fresh` 保持默认。若首次使用时提示创建 `workers.dev` 子域名，按页面提示完成。
+4. 在表单的 Worker Secrets 区域按上表逐项粘贴。只填写值，不带变量名、等号或引号。若没有显示全部字段，可先完成部署，再按下方「补齐并核对运行时配置」添加。
+5. 点击部署，等待构建结束。在 **Workers & Pages** 打开新创建的 Worker，确认生产版本已启用。**跳过路径 B**，继续核对运行时配置。
+
+<details>
+<summary>路径 B · 已有自己的 GitHub 仓库，直接连接生产分支</summary>
+
+1. 准备包含本项目完整源码的仓库。若从 ZIP 创建仓库，上传解压目录里的文件，保留目录结构。根目录应直接看到 `worker.js`、`src/`、`wrangler.toml`、`package.json` 和空值模板 `.env.example`。不要上传整个 ZIP、额外外层目录或本地密钥文件。
+2. 打开 [Cloudflare 控制台](https://dash.cloudflare.com/) → **Workers & Pages → Create application → GitHub**。按提示授权目标仓库并选中它。若列表中找不到，核对 GitHub 账号及 Cloudflare GitHub App 的仓库访问范围。
+3. 按下表核对构建配置，点击 **Save and Deploy**。后续推送到所连接的生产分支会触发部署，建议限制有权向该分支写入的人员。
+
+| 设置 | 本项目使用的值 |
+| --- | --- |
+| Worker 名称 | `tpchatbot`，与 `wrangler.toml` 的 `name` 一致。若改名，两处同时修改 |
+| Production branch | `main` 或实际的生产分支 |
+| Root directory | 仓库根目录 |
+| Build command | 留空 |
+| Deploy command | `npx wrangler deploy` |
+| 非生产分支 | 建议关闭自动预览部署 |
+| Build variables and secrets | 留空，机器人配置放在运行时 |
+
+</details>
+
+**补齐并核对运行时配置**
+
+1. 在 [Cloudflare 控制台](https://dash.cloudflare.com/) 进入 **Workers & Pages → 你的 Worker → Settings → Variables and Secrets**。确认当前查看的是生产环境。
+2. 对每个缺少的字段点击 **Add**，类型选择 **Secret**，按表填写 **Variable name** 和 **Value**。可用 **Add variable** 继续添加，最后点击 **Deploy**。已填过的 Secret 只需核对名称，值被隐藏属于正常现象。
+3. 在 **Bindings** 确认 `BOT` 绑定到 Durable Object 类 `BotState`。项目通过 `wrangler.toml` 自动创建 SQLite 存储，不需要手动创建 D1、KV 或第二个 DO。
+4. 检查两个普通变量仍是 `FREE_PLAN_CONFIRMED=yes` 和 `LEGACY_MODE=fresh`，不要添加同名 Secret。前者仅为配置开关，不能检测或更改账户套餐。
+5. 在 **Deployments** 确认最新生产部署成功。在 Worker 概览找到 **Visit**，下一步从这里打开正式地址。
+
+参考 [Cloudflare 部署按钮](https://developers.cloudflare.com/workers/platform/deploy-buttons/)、[GitHub 连接部署](https://developers.cloudflare.com/workers/ci-cd/builds/)和 [运行时 Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)。
+
+### 一键注册 Webhook
+
+1. 点击 **Visit** 打开自己的生产地址，例如 `https://tpchatbot.example.workers.dev/`。同一域名的 `/setup` 也可使用。请勿使用预览地址、带查询参数的链接或他人部署的页面。
+2. 核对页面的接收地址是自己的生产域名加 `/webhook`。**注册会替换该机器人的原有回调地址，并保留待处理更新。** 仅打开网页不会注册。
+3. 在页面打开后 **60 秒内**粘贴 `SETUP_SECRET`，点击 **一键注册 Webhook**。浏览器在本地生成签名。等待页面显示「注册成功，安装入口已关闭」。
+4. 此时 Telegram 已返回相同的回调地址。重新访问首页和 `/setup` 应返回 **404**。请继续测试真实消息，不要仅根据 404 判断成功。`/webhook` 只接收 Telegram 的 POST 请求，用浏览器直接打开会返回 405。
+
+<details>
+<summary>可选设置 · 自定义域名、禁用注册入口与免验证期</summary>
+
+- 使用已绑定的自定义域名时，先设置 `WEBHOOK_ORIGIN` 为完整 HTTPS 来源，例如 `https://bot.example.com`，不含路径、端口或末尾斜杠。部署后仅从该域名注册。
+- 验收通过后，可删除 **`SETUP_SECRET`** 并部署，或设置 `DISABLE_WEBHOOK_SETUP=yes`，让新实例直接跳过安装状态查询。**保留 `WEBHOOK_SECRET`**，消息接收仍需要它。
+- `VERIFIED_DAYS` 可设为 7 至 30 的整数，默认 30。它控制下一次答题通过后的免验证天数。
+- Git 自动部署时，将上述非敏感变量写入 `wrangler.toml` 的 `[vars]`。Token 和两把密钥始终保存在 Cloudflare Secrets。
+
+</details>
+
+<details>
+<summary>备用方式 · 仅在不使用网页时运行本地脚本</summary>
+
+备用脚本直接调用 Telegram，无法写入网页安装锁。使用此方式时请先删除 `SETUP_SECRET` 或设置 `DISABLE_WEBHOOK_SETUP=yes` 并部署。PowerShell 脚本仅适用于正式的 `workers.dev` 域名。在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
+
+```powershell
+pwsh -NoProfile -File ./tools/Register-Webhook.ps1
+```
+
+按提示输入生产域名，**不要加 /webhook**。确认域名属于自己的 Worker，输入 `YES`，再依次输入 Bot Token 与相同的 Webhook 密钥。输入会被遮挡。脚本自动添加 `/webhook`，保留待处理消息，并核对 Telegram 返回的地址。看到 `Registration verified` 后继续验收。
+
+已有 Node.js 24 的环境也可通过可信的密钥管理器向本地进程注入 `BOT_TOKEN`、`WEBHOOK_SECRET`、`WORKER_ORIGIN`，再运行 `node tools/register-webhook.mjs`。二选一即可。不要把密钥写入浏览器地址栏、README、终端命令或 GitHub。
+
+</details>
+
+### 安装验收
+
+| 操作 | 预期结果 |
+| --- | --- |
+| 用普通账号打开机器人，点击开始，发送文字「测试 1」，按提示答题 | 管理群出现独立话题和「测试 1」。如果只发了 `/start`，通过验证后再发一条普通消息才会建话题 |
+| 白名单管理员进入该话题，以个人身份发送「已收到」 | 原私聊收到「已收到」。不要在 General 回复用户 |
+| 管理员进入 General，直接发送 `/usage` | 收到当日汇总。60 秒内重复查询会被忽略 |
+| 可选，用另一账号通过验证后发送相册 | 两个账号对应不同话题，相册与回复均发往各自会话 |
+| 可选，在测试话题执行 `/ban`，测试拦截，再执行 `/unban` | 封禁期间停止转发，解封后重新验证 |
+
+### 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 构建失败或找不到 `worker.js` | 核对仓库根目录、生产分支、Worker 名称和部署命令，查看构建日志中的第一条错误 |
+| 首页首次打开就返回 404 | 确认访问的是正确 Worker，检查 `SETUP_SECRET` 是否为独立的 32 位小写十六进制字符串、是否已部署、是否设置了禁用开关。若曾注册，先测试收发 |
+| 注册页返回 400 或 403 | 400 时改用正式 HTTPS 地址，移除参数。403 时刷新页面，60 秒内重新输入安装密钥 |
+| 注册页返回 429 | 频繁刷新时等 10 秒。刚提交过注册时至少等 60 秒或按 Telegram 提示等待。若提示今日已完成，等到下一个 UTC 日 |
+| 注册页返回 502 | 明确拒绝时先核对 Token 和域名。若提示结果未确认，入口会锁定，先测试收发，避免重复注册 |
+| 注册页返回 503 | 核对运行时配置、生产版本、`BOT` 绑定和账户用量。确认 5 个字段都已作为运行时 Secret 发布 |
+| 私聊无响应或答题后无话题 | 发送普通文字测试，检查管理群 ID、话题开关、机器人管理员及管理话题权限。确认注册后没有单独更换 `WEBHOOK_SECRET` |
+| 管理员无法回复或查询用量 | 核对个人 ID、群内管理员身份和发言身份。回复要在用户话题，`/usage` 要在 General 直接发送。检查是否封禁、关闭或达到预算 |
+| 收到建话题结果不明的通知 | 按通知核对对应话题，确认后在 General 使用 `/recover 任务编号`。请用户重新发送消息 |
+
+**确需重新注册时**，先核实当前回调与收发情况。将 `SETUP_SECRET` 替换为全新随机值，移除禁用开关并部署，再从正式首页注册。旧安装密钥不能重复使用，每个 UTC 日最多确认一次网页注册。只更换安装密钥不会改变消息认证密钥。
 
 ## 管理员指令
 
@@ -38,119 +193,9 @@
 - `/cleanup` 每次检查一条用户记录，仅在确认话题已失效时重置映射。再次执行可继续检查。
 - `/recover 任务编号` 仅用于创建话题结果不明的情况。先按机器人提示核对未关联的话题，再在 General 中执行。重置后用户需重新发消息，旧消息不会自动重发。
 
-## GitHub 一键连接部署
+## 用量与隐私
 
-**全新安装** · Cloudflare Workers Free · 一个 SQLite 型 Durable Object · 无需 D1、KV 或自建服务器
-
-[打开 Cloudflare 控制台](https://dash.cloudflare.com/)　｜　[创建 GitHub 仓库](https://github.com/new)　｜　[下载或查看安装助手](./Install.html)
-
-解压后双击 **Install.html**。安装助手可以在本地生成两把独立密钥，也能根据你实际发布的 GitHub 地址生成一键部署按钮。GitHub 文件预览不会执行 HTML，请在本机打开下载的文件。
-
-| 使用场景 | 选哪条路径 |
-| --- | --- |
-| 自己使用，推荐私有仓库 | 按 A 连接自己的 GitHub 仓库，之后推送到生产分支自动部署 |
-| 直接部署公开模板 | 按 B 点击页面顶部的 **Deploy to Cloudflare** 按钮，创建自己的副本 |
-
-> 一键部署负责导入代码、构建 Worker 和创建存储绑定。Telegram 首次授权和 Webhook 注册仍需单独完成。不要将 Bot Token、密钥或真实账号配置提交到 GitHub。
-
-## 1　准备机器人与群组
-
-1. 确认 Cloudflare 账户使用 **Workers Free**。如提示付费或升级，请停止。此项目使用一个名为 `BOT` 的 SQLite 型 DO 绑定，所有会话共用一个实例，D1 用量为零。
-2. 在 [@BotFather](https://t.me/BotFather) 创建新机器人，保存 Token。保留 Group Privacy，创建私密超级群并开启话题，将机器人设为管理员，授予管理话题所需的权限。仅邀请有权阅读私聊的工作人员。
-3. 在 Telegram 桌面版复制私密超级群内的消息链接。对于 `https://t.me/c/1234567890/…`，群 ID 是 `-1001234567890`。从可信的 Telegram 账号资料或本地数据导出中核实管理员个人数字 ID。群 ID 和个人 ID 不能混用。
-4. 使用安装助手或密码管理器分别生成 `WEBHOOK_SECRET` 与 `SETUP_SECRET`，每把均为 32 位随机小写十六进制字符串（16 字节，128 比特）。请分开保存，禁止复用。
-
-## 2　把源码连接到 Cloudflare
-
-使用顶部一键部署按钮时可直接跳到 B。如需手动连接自己的仓库，请先在 GitHub 创建空仓库，上传解压目录**里面的全部文件**。确认默认分支根目录直接包含 `worker.js`、`src/`、`package.json`、`wrangler.toml` 和隐藏文件 `.env.example`。不要只上传 ZIP 或单独上传 worker.js。若浏览器略过隐藏文件，可在 GitHub 用 **Add file → Create new file** 创建同名文件，复制空白模板，保持值为空。
-
-### A　连接自己的仓库
-
-1. 打开 [Cloudflare 控制台](https://dash.cloudflare.com/) → **Workers & Pages → Create application → GitHub**。部分界面显示 **Import a repository** 或 **Connect to Git**。选择 Worker 项目。
-2. 仅授权目标仓库，选择刚上传源码的仓库，按下表核对设置。
-3. 点击 **Save and Deploy**。首次构建完成后，在该 Worker 的设置中按第 3 步配置运行时 Secrets。配置完成前，入口默认拒绝业务请求。
-
-| 设置 | 填写值 |
-| --- | --- |
-| Worker 名称 | `tpchatbot`，必须与 wrangler.toml 的 name 一致。名称冲突时同时修改两处 |
-| Production branch | `main`，或实际保存本版代码的默认分支 |
-| Root directory | 仓库根目录，保留默认值 |
-| Build command | 留空 |
-| Deploy command | `npx wrangler deploy` |
-| Preview / 非生产分支 | 建议关闭自动预览部署。对生产分支启用合并审核 |
-| Build variables and secrets | 留空。不要把机器人凭据交给构建脚本 |
-
-连接后，向生产分支推送会触发部署。首次验收时在 **Deployments** 核对提交版本和发布结果。
-
-### B　直接部署 TPChatbot 公开模板
-
-1. 点击 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot)，核对来源为 `sgipro/TPChatbot`，选择自己的 GitHub 账户和 Workers Free 账户。
-2. Cloudflare 会复制模板并配置存储绑定。在部署表单中填写第 3 步的 5 个 Secrets。若未显示某个字段，部署后再到 Worker 设置中补齐。
-3. 部署成功后直接打开生产 Worker 首页，按第 4 步注册 Webhook。无需下载源码或安装命令行工具。
-
-## 3　填写运行时 Secrets
-
-进入 **Workers & Pages → 你的 Worker → Settings → Variables and Secrets → Add**，选择 **Secret** 类型。逐项添加，保存并部署。已在一键表单填过的项目无需重复录入。
-
-| 名称 | 值 |
-| --- | --- |
-| `BOT_TOKEN` | BotFather 签发的完整 Token，不加 bot 前缀 |
-| `WEBHOOK_SECRET` | 消息认证密钥，只填入 Cloudflare，Worker 注册时交给 Telegram |
-| `SETUP_SECRET` | 单独生成的一次性安装密钥，首次注册时只在自己的正式 Worker 页面输入 |
-| `SUPERGROUP_ID` | 管理群数字 ID，格式为 `-100…` |
-| `ADMIN_IDS` | 管理员个人数字 ID。多人用英文逗号隔开，不留空格。每人还须为当前群管理员或群主 |
-
-本安装包按已确认的 Workers Free 账户配置。`FREE_PLAN_CONFIRMED` 已在 wrangler.toml 中设为 `yes`，保留默认值即可，无需添加同名 Secret。这个标记无法检测或更改 Cloudflare 套餐。若将模板分享给其他人，提醒对方先核实目标账户套餐。
-
-保存后确认 **Bindings** 中 `BOT` 指向 `BotState`，配置中的 `LEGACY_MODE` 保留默认 `fresh`。复制生产域名，例如 `https://tpchatbot.example.workers.dev`。
-
-## 4　在 Worker 网页一键注册 Webhook
-
-1. 在 Cloudflare 的 Worker 概览点击 **Visit**，或打开正式地址，例如 `https://tpchatbot.example.workers.dev/`。也可访问同一域名的 `/setup`。请勿使用预览链接。
-2. 确认页面上的接收地址是自己的正式域名加 `/webhook`，粘贴 `SETUP_SECRET`，点击 **一键注册 Webhook**。请勿在网页输入 `BOT_TOKEN` 或 `WEBHOOK_SECRET`。
-3. 出现 **注册成功** 表示 Telegram 已接受注册并返回相同的回调地址。首页和 `/setup` 会自动关闭并返回 404，重启或重新部署相同配置不会解锁。继续第 5 步测试收发。页面打开超过 60 秒时，请刷新后再提交。
-
-浏览器用安装密钥在本地生成绑定回调地址和时间的 HMAC 签名。Worker 向 Telegram 提交消息认证密钥，安装密钥不会交给 Telegram。仅打开网页不会更改配置。注册会替换该机器人的旧 Webhook，并保留待处理更新。
-
-**失败与重新注册**
-
-- Telegram 明确拒绝时，核对配置，等待至少 60 秒或 Telegram 指定的更长时间，刷新页面获取新签名。
-- 网络超时、核对失败或注册中断时，入口会保持锁定。先测试机器人收发，避免重复注册。
-- 确需再次注册时，在 Cloudflare 将 `SETUP_SECRET` 换成全新的随机值并部署，不要复用旧值。每个 UTC 日最多确认一次注册。更换安装密钥不会更改消息认证密钥。
-
-**可选设置**　使用自定义域名时，添加 Worker 运行时变量 `WEBHOOK_ORIGIN`，值为完整的 HTTPS 来源（例如 `https://bot.example.com`，不带路径或末尾斜杠），然后从该地址打开网页。设置后仅此域名可用于网页注册。要完全禁用安装入口并跳过安装状态查询，可删除 `SETUP_SECRET` 或将 `DISABLE_WEBHOOK_SETUP` 设为 `yes`，不影响 `/webhook` 接收消息。使用 Git 自动部署时，请将这些非敏感变量同步到 wrangler.toml 的 `[vars]`。
-
-<details>
-<summary>备用方式 · 仅在不使用网页时运行本地脚本</summary>
-
-备用脚本直接调用 Telegram，无法写入网页安装锁。使用此方式时请先删除 `SETUP_SECRET` 或设置 `DISABLE_WEBHOOK_SETUP=yes` 并部署。然后在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
-
-```powershell
-pwsh -NoProfile -File ./tools/Register-Webhook.ps1
-```
-
-按提示输入生产域名，**不要加 /webhook**。确认域名属于自己的 Worker，输入 `YES`，再依次输入 Bot Token 与相同的 Webhook 密钥。输入会被遮挡。脚本自动添加 `/webhook`，保留待处理消息，并核对 Telegram 返回的地址。看到 `Registration verified` 后继续验收。
-
-已有 Node.js 24 的环境也可通过可信的密钥管理器向本地进程注入 `BOT_TOKEN`、`WEBHOOK_SECRET`、`WORKER_ORIGIN`，再运行 `node tools/register-webhook.mjs`。二选一即可。不要把密钥写入浏览器地址栏、README、终端命令或 GitHub。
-
-</details>
-
-## 5　安装验收
-
-- 普通账号私聊机器人并发送一条测试消息。答题后，管理群应出现一个独立话题和一条转发。
-- 名单内的管理员在该话题回复，确认用户收到。普通成员不能代发消息。用另一账号发送相册，确认各自的话题和收件人正确。
-- 在测试话题执行 `/ban`，确认新消息不转发。再执行 `/unban`，确认重新验证后能正常通信。
-
-| 常见现象 | 先检查 |
-| --- | --- |
-| 构建失败 | 检查 Worker 名称、分支、根目录和 src 文件夹。选择 Worker 服务 |
-| 首页未显示注册页面 | 注册后 404 属正常现象。首次安装检查 `SETUP_SECRET` 是否独立且为 32 位小写十六进制，再核对正式域名和禁用开关 |
-| 网页注册失败 | 检查两把密钥是否填反，按第 4 步的失败提示处理 |
-| Telegram 无响应 | 检查消息认证密钥、Bot Token、管理员 ID、群 ID、生产域名和绑定。403 优先检查两端密钥，503 检查配置和预算。修正后重新注册 |
-| 管理员不能回信 | 检查用户数字 ID、当前管理员角色、是否匿名发送及话题状态 |
-| 免费额度不足 | 暂停新增流量并检查 Dashboard。每日配额按 UTC 00:00 重置，存储空间不会每天重置 |
-
-**隐私与清理**　机器人按消息编号转发，不在数据库中保存聊天正文或附件。保留话题映射、封禁、信任及必要的任务记录。有业务活动时每小时最多扫描 24 条用户记录，逐批清理闲置满 30 天且无话题、无管理保护或建话题任务的临时用户。设置可选变量 `VERIFIED_DAYS` 可指定答题免验证期（7 至 30 天，默认 30 天）。
+**隐私与清理**　机器人按消息编号转发，不在数据库中保存聊天正文或附件。保留话题映射、封禁、信任及必要的任务记录。有业务活动时每小时最多扫描 24 条用户记录，逐批清理闲置满 30 天且无话题、无管理保护或建话题任务的临时用户。
 
 **免费用量说明。** 每个机器人每天最多接收 2,000 条新业务更新、发起 8,000 次 Telegram API 调用。消息和按钮均计入更新。网页注册每次预留两次 API 调用。首页查询复用同一个 DO，错误签名在 Worker 边缘拒绝。SQL 读写预算分别为 300 万行与 7.8 万行，接收新消息在预算约 76% 处提前停止，为积压任务留余量。数据库超过 256 MiB 时暂停接收。以上均为应用侧保护，不能覆盖同一账户的其他项目、全部平台开销或账户改为付费计划后的账单。达到上限可能导致服务暂停，Telegram 重投也有时限。
 
@@ -165,7 +210,7 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 - 队列空闲时取消闹钟。遇到本地发送限速时暂停一秒，不消耗投递重试次数。异常任务最多重试 3 次，结果不明的写操作不会自动重发。Telegram 明确拒绝创建话题后，待发编号会清空，请核对情况后重新发送。
 - 达到接收预算时，未接收的新请求返回 503，同一实例最多缓存 60 秒的暂停状态。已入队任务可使用预留预算。处理预算用尽时等待 UTC 次日恢复。持续性存储错误会延长等待时间，请在 Cloudflare 检查 DO 请求、存储读写和报错记录。
 
-官方说明见 [GitHub 连接部署](https://developers.cloudflare.com/workers/ci-cd/builds/)、[部署按钮](https://developers.cloudflare.com/workers/platform/deploy-buttons/)、[免费 DO 额度](https://developers.cloudflare.com/durable-objects/platform/pricing/)和 [Telegram Webhook](https://core.telegram.org/bots/api#setwebhook)。
+官方说明见 [免费 DO 额度](https://developers.cloudflare.com/durable-objects/platform/pricing/)和 [Telegram Webhook](https://core.telegram.org/bots/api#setwebhook)。
 
 ## 许可与来源
 

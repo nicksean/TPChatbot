@@ -1,5 +1,6 @@
 {
   "name": "tpchatbot",
+  "description": "基于 Cloudflare Workers 的 Telegram 双向私聊机器人，支持管理群话题回复、答题验证、相册转发和一次性 Webhook 注册。",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,7 +13,7 @@
         "description": "自动创建 SQLite 型 Durable Object。全新安装无需 D1 或 KV。"
       },
       "BOT_TOKEN": {
-        "description": "从 [BotFather](https://t.me/BotFather) 获取。仅填入此 Secret。"
+        "description": "在 [BotFather](https://t.me/BotFather) 发送 /newbot，粘贴完整 Token，不加 bot 前缀。"
       },
       "WEBHOOK_SECRET": {
         "description": "消息认证密钥，使用安装助手生成 32 位随机小写十六进制字符串。请勿填入注册网页。"
@@ -21,10 +22,10 @@
         "description": "独立的一次性安装密钥，使用安装助手另生成 32 位随机小写十六进制字符串，部署后在 Worker 首页输入。"
       },
       "ADMIN_IDS": {
-        "description": "允许操作的 Telegram 用户数字 ID。多个 ID 用英文逗号分隔，不加空格。"
+        "description": "群主或管理员的个人数字 ID。多人用英文逗号分隔，不加空格，不填 @用户名。"
       },
       "SUPERGROUP_ID": {
-        "description": "开启话题的管理超级群 ID，以 -100 开头。"
+        "description": "开启话题的私密管理超级群 ID，以 -100 开头。机器人须有管理话题权限。"
       },
       "FREE_PLAN_CONFIRMED": {
         "description": "此安装包专供 Workers Free 账户。保留预设值 yes，无需添加同名 Secret。"
