@@ -1,3 +1,4 @@
+import {business,control,paused,changeService,report} from "./service.js";
 import {telegram} from "./edge.js";
 import {Store, BudgetError, QueueFull, InvalidUser, DAY, LIMITS} from "./store.js";
 import {Logic} from "./logic.js";
@@ -46,12 +47,52 @@ export class Engine extends Logic {
     return job;
   }
   busy() {
-    const seconds=Math.max(1,Math.ceil((this.paused-this.now())/1000));
+    const seconds=Math.max(1,Math.ceil((this.busyUntil-this.now())/1000));
     return new Response(null,{status:503,headers:{"Retry-After":String(seconds)}});
+  }
+  pauseResponse(x,state,now) {
+    if(x.type==="admin") return response(200);
+    const ttl=state.until===-1 ? 3000 : Math.min(3000,state.until-now);
+    const headers={"X-Pause-Wait":String(ttl)};
+    const silent=()=>new Response(null,{headers});
+    // Answer once via the webhook itself. Never enqueue a notification or
+    // retain the original update during maintenance.
+    if(this.busyUntil>now || this.quietUntil>now) return silent();
+    const db=this.db;
+    try {
+      const result=db.tx(m=>{
+        if((m.pauseNotices||0)>=LIMITS.pauseNotices) {
+          this.quietUntil=this.tomorrow();
+          return "limited";
+        }
+        const u=db.user(x.uid);
+        if(u?.ban || (!u && this.env.LEGACY_MODE==="import") ||
+           !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take("pause:"+x.uid,1,60000)) return "limited";
+        m.pauseNotices=(m.pauseNotices||0)+1;
+        m.api++;
+        return "notify";
+      },true);
+      if(result!=="notify") return silent();
+    } catch(e) {
+      if(e instanceof BudgetError) this.quietUntil=e.daily ? this.tomorrow() : now+5000;
+      else if(!(e instanceof InvalidUser)) throw e;
+      return silent();
+    }
+    const text="机器人暂时停止服务，请稍后再试。暂停期间的消息不会转发，请恢复后重发。";
+    return Response.json(x.type==="answer" ?
+      {method:"answerCallbackQuery",callback_query_id:x.cb,text} :
+      {method:"sendMessage",chat_id:x.uid,text},{headers});
   }
   async accept(x) {
     try {
-      if(this.paused>this.now()) return this.busy();
+      const now=this.now();
+      if(business(x)) {
+        const state=this.db.service;
+        if(paused(state,now)) return this.pauseResponse(x,state,now);
+        // Telegram can deliver old updates after a manual or timed resume.
+        if(x.sent && x.sent*1000<state.until) return response(200);
+      }
+      if(this.busyUntil>now && !control(x)) return this.busy();
       let wait=0;
       const status=this.db.admit(x,item=>{
         try { return this.inlinePrivate(item); }
@@ -83,7 +124,7 @@ export class Engine extends Logic {
       return accepted();
     } catch(e) {
       if(!(e instanceof BudgetError)) return response(503);
-      this.paused=e.daily ? this.tomorrow() : this.now()+5000;
+      this.busyUntil=e.daily ? this.tomorrow() : this.now()+5000;
       return this.busy();
     }
   }
@@ -124,7 +165,7 @@ export class Engine extends Logic {
       } else {
         this.storageFailures=Math.min((this.storageFailures||0)+1,7);
         this.resumeAt=this.now()+Math.min(3600000,60000*2**(this.storageFailures-1));
-        this.paused=Math.max(this.paused||0,this.resumeAt);
+        this.busyUntil=Math.max(this.busyUntil||0,this.resumeAt);
         console.warn("worker_storage_error");
       }
     }
@@ -146,7 +187,7 @@ export class Engine extends Logic {
           return this.fail(current,job,"unknown");
         db.finish(current,"unknown");
         if(job.type==="create") {
-          const u=db.user(job.uid);
+          const u=db.user(job.uid,true);
           if(u?.creating===job.ticket) {
             u.blockedUntil=this.now()+7*DAY;
             u.pending=[];
@@ -187,6 +228,8 @@ export class Engine extends Logic {
       }
     });
     if(row.phase==="sending") return fail("unknown");
+    if(business(x) && (paused(db.service,this.now()) ||
+       (x.serviceEpoch||0)!==(db.service.epoch||0))) return db.tx(()=>db.finish(row));
     if(this.now()-row.born>DAY) return fail("expired");
     // Flush only constructs a local send job. Recheck the actor at actual delivery.
     const actor=x.type==="admin" ? x.uid : x.type==="flush" ? 0 : x.actor;
@@ -195,8 +238,12 @@ export class Engine extends Logic {
       if(role.retry || role.unknown) return retry(role.retry || 3);
       if(!role.ok) return fail("denied");
     }
-    if(x.type==="admin" && x.cmd==="/usage") {
-      const result=await this.call("sendMessage",{chat_id:this.group,text:this.usage()},row);
+    if(control(x) || (x.type==="admin" && x.cmd==="/usage")) {
+      const now=this.now();
+      let text=control(x) ? report(changeService(db,x,now),now) : this.usage();
+      if(control(x) && this.busyUntil>now && !paused(db.service,now))
+        text+="\n当前仍受用量或存储限制，普通消息暂缓接收。";
+      const result=await this.call("sendMessage",{chat_id:this.group,text},row);
       if(result.retry) return retry(result.retry);
       if(!result.ok) return fail(result.unknown?"unknown":"failed");
       return db.tx(()=>db.finish(row));
@@ -295,6 +342,9 @@ export class Engine extends Logic {
     return [
       "TPChatbot 用量 · "+date+" UTC",
       "业务更新 "+(today?m.received:0)+" / "+LIMITS.updates,
+      "暂停与状态指令 "+(today?m.controls||0:0)+" / "+LIMITS.controls+
+        "，恢复专用 "+(today?m.resumes||0:0)+" / "+LIMITS.resumes,
+      "暂停提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,
       "Telegram API 预算已用 "+(today?m.api:0)+" / "+LIMITS.api,
       "SQL 估算读取 "+(today?m.read+db.outsideReads:0)+" / "+LIMITS.reads+" 行",
       "SQL 估算写入 "+(today?m.write:0)+" / "+LIMITS.writes+" 行",
@@ -326,7 +376,7 @@ export class Engine extends Logic {
     // Don't treat an ambiguous create as safe to repeat. The ticket is the topic suffix.
     if(reason!=="unknown" || x.type!=="create") this.releaseClaim(x);
     else {
-      const u=this.db.user(x.uid);
+      const u=this.db.user(x.uid,true);
       if(u?.creating===x.ticket) {
         u.blockedUntil=this.now()+7*DAY;
         u.pending=[];

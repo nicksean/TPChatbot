@@ -1,3 +1,4 @@
+import { control } from "./service.js";
 import { setup } from "./setup.js";
 
 // Best effort only, scoped to one environment. The DO remains authoritative.
@@ -35,6 +36,7 @@ function normalize(u, env) {
   if (!actor || actor.is_bot || !id(actor.id) || m.sender_chat) return;
   const priv = m.chat.type === "private" && m.chat.id === actor.id;
   const mid = m.message_id, uid = actor.id;
+  const sent = id(m.date) ? m.date : undefined;
   if (q) {
     const match = typeof q.data === "string" && /^v:([0-9a-f]{32}):([0-3])$/.exec(q.data);
     if (!priv || !match || typeof q.id !== "string" || !/^[\w-]{1,128}$/.test(q.id) ||
@@ -49,28 +51,30 @@ function normalize(u, env) {
     "video_note","contact","location","venue","poll","dice"].some(k => m[k]);
   if (priv) {
     if (!content || (text.startsWith("/") && text !== "/start")) return;
-    return {type:"private",uid,mid,group,start:text === "/start"};
+    return {type:"private",uid,mid,sent,group,start:text === "/start"};
   }
   if (!env.ADMIN_IDS.split(",").includes(String(uid))) return;
   const thread = m.message_thread_id ?? 0;
   const recovery = /^\/recover ([1-9]\d{0,15})$/.exec(text);
-  const cmd = recovery ? "/recover" : text.startsWith("/") ? text : "";
+  const pause = /^\/pause(?: ([1-9]\d{0,5}))?$/.exec(text);
+  if (pause && Number(pause[1])>525600) return;
+  const cmd = pause ? "/pause" : recovery ? "/recover" : text.startsWith("/") ? text : "";
   if (cmd && (m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
       m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot)) return;
-  if (cmd && !commands.has(cmd) && !recovery) return;
   if (thread !== 0 && !id(thread)) return;
-  if (cmd==="/usage") {
+  if (cmd==="/usage" || pause || cmd==="/resume" || cmd==="/status") {
     if(thread>1) return;
-    return {type:"admin",uid,mid,cmd};
+    return {type:"admin",uid,mid,cmd,minutes:pause ? Number(pause[1]||0) : undefined};
   }
   if (recovery) {
     if (thread > 1 || !id(Number(recovery[1]))) return;
     return {type:"admin",uid,mid,cmd,task:Number(recovery[1])};
   }
+  if (cmd && !commands.has(cmd)) return;
   if (cmd !== "/cleanup" && (!id(thread) || thread === 1)) return;
   const event = m.forum_topic_closed ? "closed" : m.forum_topic_reopened ? "opened" : "";
   if (!content && !event) return;
-  return {type:"admin",uid,mid,thread,cmd,event,group};
+  return {type:"admin",uid,mid,sent,thread,cmd,event,group};
 }
 
 export async function webhook(request, env) {
@@ -105,7 +109,7 @@ export async function webhook(request, env) {
   try {
     let cache=recent.get(env);
     if(!cache) {
-      cache={ids:new Map(),buckets:new Map(),until:0};
+      cache={ids:new Map(),buckets:new Map(),paused:new Map(),until:0};
       recent.set(env,cache);
     }
     const now=Date.now();
@@ -114,11 +118,21 @@ export async function webhook(request, env) {
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
     if(bucket && cache.buckets.get(bucket)>now) return ok();
-    if(cache.until>now) return reject(503);
+    if(item.type!=="admin" && cache.paused.get(item.uid)>now) return ok();
+    if(cache.until>now && !control(item)) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
     const result=await stub.fetch("https://internal/accept", {method:"POST",
       body:JSON.stringify({...item, update:u.update_id})});
     if(result.status===200) {
+      if(item.cmd==="/pause" || item.cmd==="/resume") {
+        cache.paused.clear();
+        cache.until=0;
+      }
+      const ttl=Number(result.headers.get("X-Pause-Wait"));
+      if(item.type!=="admin" && ttl>0 && ttl<=3000) {
+        if(cache.paused.size>=512) cache.paused.delete(cache.paused.keys().next().value);
+        cache.paused.set(item.uid,now+ttl);
+      }
       const wait=Number(result.headers.get("X-Bucket-Wait"));
       if(bucket && wait>0 && wait<=60000 && now+wait>Date.now()) {
         if(cache.buckets.size>=512) cache.buckets.delete(cache.buckets.keys().next().value);
@@ -126,6 +140,8 @@ export async function webhook(request, env) {
       }
       if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
       cache.ids.set(u.update_id,Date.now()+60000);
+      if(ttl>0 && result.headers.get("content-type")?.includes("application/json"))
+        return new Response(result.body,{headers:{"content-type":"application/json"}});
       return ok();
     } else if(result.status===503) {
       const seconds=Number(result.headers.get("Retry-After"));

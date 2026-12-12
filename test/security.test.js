@@ -55,6 +55,7 @@ function rig(legacy=false) {
       method:opts.method||"POST",headers:{"content-type":opts.content||"application/json",
         "X-Telegram-Bot-Api-Secret-Token":auth||""},body:opts.method==="GET"?undefined:
         typeof data==="string"?data:JSON.stringify(data)}),env);
+    state.lastResponse=res;
     return res.status;
   };
   state.pump=async()=>{
@@ -811,4 +812,179 @@ test("removed quizzes stay out of both the fixed bank and generated additions",(
   assert.equal(generated.size,298);
   for(let a=1;a<=20;a++) for(let b=1;b<=15;b++)
     assert.equal(generated.has(a+" 加 "+b+" 等于几？"),a!==1 || b>2);
+});
+
+test("service controls reject wrong chat, topic, sender, malformed durations and revoked roles",async()=>{
+  const h=rig();
+  for(const cmd of ["/pause","/pause 30","/status","/resume"]) {
+    const forwarded=h.admin(0,cmd);forwarded.message.forward_origin={};
+    const via=h.admin(0,cmd);via.message.via_bot={};
+    for(const m of [forwarded,via,h.admin(81,cmd),h.admin(0,cmd,55),h.pm(33,100,"",cmd)])
+      assert.equal(await h.send(m),200);
+  }
+  for(const arg of ["0","-1","1.5","30 extra","525601","99999999999","abc"])
+    await h.send(h.admin(0,"/pause "+arg));
+  assert.equal(h.stubCalls,0);
+  h.roles.delete(44);
+  await h.send(h.admin(1,"/pause",44));
+  assert.equal(h.db.service.until,undefined);
+  assert.equal(h.count("sendMessage"),0);
+  await h.send(h.admin(0,"/pause"));
+  await h.send(h.admin(0,"/resume",44));
+  assert.equal(h.db.service.until,-1);
+  assert.equal(h.count("sendMessage"),1);
+});
+
+test("indefinite pause survives restarts and midnight; both directions stop, moderation stays available",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  await h.send(h.admin(0,"/pause"));
+  h.advance(2*DAY);h.restart();
+  await h.send(h.admin(1,"/status"));
+  assert.match(h.calls.at(-1).text,/无限期/);
+  await h.send(h.admin(81,"reply"));
+  await h.send(h.pm(11,1));
+  const notice=await h.lastResponse.json();
+  assert.equal(notice.method,"sendMessage");
+  assert.equal(notice.chat_id,11);
+  assert.match(notice.text,/暂时停止服务/);
+  assert.equal(h.lastResponse.headers.get("X-Pause-Wait"),null);
+  const n=h.stubCalls;
+  for(let i=2;i<20;i++) await h.send(h.pm(11,i));
+  assert.equal(h.stubCalls,n);
+  h.advance(4000);await h.send(h.pm(11,20));
+  assert.equal(await h.lastResponse.text(),"OK");
+  await h.send(h.admin(82,"/ban"));
+  await h.send(h.pm(12,1));
+  assert.equal(await h.lastResponse.text(),"OK");
+  await h.send(h.admin(0,"/usage"));
+  assert.match(h.calls.at(-1).text,/TPChatbot/);
+  assert.equal(h.count("copyMessage")+h.count("forwardMessage"),0);
+  assert.equal(h.db.next(),undefined);
+  await h.send(h.admin(0,"/resume"));
+  assert.match(h.calls.at(-1).text,/已开启/);
+  await h.send(h.pm(11,21));
+  await h.send(h.admin(81,"new reply"));
+  assert.equal(h.count("copyMessage"),1);
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.db.user(11).verified,"trusted");
+  assert.equal(h.db.user(12).ban,true);
+});
+
+test("timed pause expires without an alarm; no delayed updates cross the boundary",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.send(h.admin(1,"/pause 30"));
+  assert.match(h.calls.at(-1).text,/30 分钟.*北京时间/);
+  const late=h.pm(11,1),reply=h.admin(81,"delayed");
+  late.message.date=reply.message.date=h.now()/1000;
+  h.advance(1799500);h.restart();
+  await h.send(h.admin(0,"/status"));
+  assert.match(h.calls.at(-1).text,/1 分钟/);
+  await h.send(h.pm(11,2));
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+  h.advance(500);
+  await h.send(late);await h.send(reply);
+  assert.equal(h.count("copyMessage")+h.count("forwardMessage"),0);
+  const fresh=h.pm(11,3);fresh.message.date=h.now()/1000;
+  await h.send(fresh);
+  assert.equal(h.count("forwardMessage"),1);
+  await h.send(h.admin(1,"/status"));
+  assert.match(h.calls.at(-1).text,/已开启/);
+});
+
+test("pause invalidates pending verification, answers, albums and delivery retries across resume",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.send(h.pm(12,1));
+  const challenge=h.db.user(12).challenge;
+  h.override=m=>m==="forwardMessage"?{retry:10}:null;
+  await h.send(h.pm(11,1));await h.send(h.pm(11,2,"album"));
+  await h.send(h.admin(81,"image",33,"reply-album"));
+  await h.send(h.admin(0,"/pause 30"));
+  await h.send(h.answer(12,challenge));
+  assert.equal((await h.lastResponse.json()).method,"answerCallbackQuery");
+  await h.send(h.pm(13,1));
+  assert.equal(h.db.user(13),undefined);
+  await h.send(h.admin(0,"/resume"));
+  h.override=undefined;
+  h.advance(11000);h.restart();await h.pump();
+  await h.send(h.answer(12,challenge));
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.count("copyMessage")+h.count("createForumTopic"),0);
+  assert.deepEqual(h.db.user(11).albums,{});
+  await h.send(h.pm(12,2));
+  await h.send(h.answer(12,h.db.user(12).challenge));
+  assert.equal(h.count("createForumTopic"),1);
+  assert.equal(h.calls.filter(c=>c.method==="forwardMessage").at(-1).message_id,2);
+});
+
+test("stale and retried controls cannot roll back a newer decision or extend the timer",async()=>{
+  const h=rig();
+  h.override=m=>m==="sendMessage"?{retry:5}:null;
+  await h.send(h.admin(0,"/pause 30"));
+  const until=h.db.service.until;
+  h.advance(5000);h.override=undefined;h.restart();await h.pump();
+  assert.equal(h.db.service.until,until);
+  h.override=m=>m==="getChatMember"?{retry:5}:null;
+  await h.send(h.admin(0,"/resume"));
+  h.override=undefined;await h.send(h.admin(0,"/pause",44));
+  h.advance(5000);await h.pump();
+  assert.equal(h.db.service.until,-1);
+});
+
+test("control reserve still checks roles at ingress limit and obeys hard budgets",async()=>{
+  const h=rig();
+  h.db.tx(m=>m.received=2000);
+  assert.equal(await h.send(h.pm(11,1)),503);
+  assert.equal(await h.send(h.admin(0,"/pause")),200);
+  assert.equal(h.count("getChatMember"),1);
+  assert.equal(h.db.service.until,-1);
+  assert.equal(await h.send(h.pm(11,2)),200);
+  assert.equal(await h.lastResponse.text(),"OK");
+  h.db.tx(m=>m.api=8000);
+  assert.equal(await h.send(h.admin(0,"/resume")),503);
+  assert.equal(h.db.service.until,-1);
+});
+
+test("pause notices stop at the daily cap and do not enqueue or store messages",async()=>{
+  const h=rig();
+  await h.send(h.admin(0,"/pause"));
+  h.db.tx(m=>m.pauseNotices=299);
+  await h.send(h.pm(11,1));
+  assert.equal((await h.lastResponse.json()).method,"sendMessage");
+  await h.send(h.pm(12,1));
+  assert.equal(await h.lastResponse.text(),"OK");
+  assert.equal(h.db.next(),undefined);
+  assert.equal(h.db.run("SELECT count(*) AS n FROM seen").n,1);
+  assert.equal(h.db.run("SELECT count(*) AS n FROM users").n,0);
+});
+
+test("status traffic cannot exhaust reserved resume capacity or bypass daily limits",async()=>{
+  const h=rig();
+  await h.send(h.admin(0,"/pause"));
+  h.db.tx(m=>m.controls=50);
+  await h.send(h.admin(0,"/status"));
+  assert.equal(h.count("getChatMember"),1);
+  await h.send(h.admin(0,"/resume"));
+  assert.equal(h.count("getChatMember"),2);
+  assert.equal(h.db.service.until,h.now());
+  h.db.tx(m=>m.resumes=10);
+  await h.send(h.admin(0,"/resume"));
+  assert.equal(h.count("getChatMember"),2);
+});
+
+test("priority pause cancels queued work but keeps ambiguous topic creation locked for recovery",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.tx(()=>{
+    h.db.push({type:"send",uid:11,actor:0,thread:81,epoch:1,ids:[1]});
+    h.db.save({uid:12,thread:null,verified:"trusted",epoch:1,albums:{},pending:[{mid:2}],creating:"ticket"});
+    h.db.push({type:"create",uid:12,ticket:"ticket"});
+    h.db.run("UPDATE tasks SET phase='sending' WHERE id=2");
+  });
+  await h.send(h.admin(0,"/pause"));
+  assert.equal(h.count("forwardMessage"),0);
+  assert.ok(h.db.user(12).blockedUntil>h.now());
+  await h.send(h.admin(0,"/resume"));
+  await h.send(h.pm(12,3));
+  assert.equal(h.count("createForumTopic"),0);
+  await h.send(h.admin(0,"/recover 2"));
+  assert.equal(h.db.user(12).creating,undefined);
 });

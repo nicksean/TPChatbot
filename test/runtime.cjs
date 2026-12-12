@@ -79,6 +79,21 @@ async function main() {
     assert.equal(reports()[0][1].chat_id,-100123);
     assert.equal(calls.filter(([method])=>method==="getChatMember").length,1);
     console.log("PASS workerd: admin usage report, live role check and rate limit");
+    const control=async(mid,text,expected)=>{
+      const before=calls.length;
+      assert.equal((await send({update_id:mid,message:{message_id:mid,chat:{id:-100123,type:"supergroup"},
+        from:{id:33},text}})).status,200);
+      for(let i=0;i<100&&calls.length<before+2;i++) await wait(50);
+      assert.equal(calls[before][0],"getChatMember");
+      assert.equal(calls[before+1][0],"sendMessage");
+      assert.match(calls[before+1][1].text,expected);
+    };
+    await control(12,"/pause 30",/30 分钟/);
+    const stopped=await send({update_id:13,message:{message_id:13,from:a,chat,text:"paused"}});
+    assert.equal((await stopped.json()).method,"sendMessage");
+    await control(14,"/status",/已暂停/);
+    await control(15,"/resume",/已开启/);
+    console.log("PASS workerd: timed pause, webhook notice, status, resume");
     console.log("PASS workerd + SQLite DO: webhook, duplicate, quiz, callback, topic, pending forward, album alarm");
   } finally { await mf.dispose(); }
 }

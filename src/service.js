@@ -1,0 +1,30 @@
+export const control = x => x.type==="admin" && ["/pause","/resume","/status"].includes(x.cmd);
+export const paused = (state,now) => state.until===-1 || state.until>now;
+
+export function business(x) {
+  if(x.type==="admin") return !x.cmd && !x.event;
+  if(x.type==="notice") return x.chat>0;
+  return !["remove","topic"].includes(x.type);
+}
+
+// The last accepted command wins even when an older role check or reply retries.
+export function changeService(db,x,now) {
+  const old=db.service;
+  if(x.cmd==="/status" || x.mid<=(old.mid||0)) return old;
+  const next={...old,mid:x.mid};
+  if(x.cmd==="/pause") {
+    next.epoch=(old.epoch||0)+1;
+    next.until=x.minutes ? now+x.minutes*60000 : -1;
+  } else if(paused(old,now)) next.until=now;
+  db.tx(m=>{ m.service=next; });
+  db.serviceCache=next;
+  return next;
+}
+
+export function report(state,now) {
+  if(!paused(state,now)) return "机器人服务已开启。发送 /pause 可暂停。";
+  if(state.until===-1) return "机器人已暂停服务（无限期）。发送 /resume 恢复。";
+  const end=new Date(state.until+8*3600000).toISOString().slice(0,19).replace("T"," ");
+  return "机器人已暂停服务，剩余约 "+Math.ceil((state.until-now)/60000)+
+    " 分钟。北京时间 "+end+" 自动恢复，发送 /resume 可提前恢复。";
+}

@@ -1,6 +1,8 @@
+import {control} from "./service.js";
 export const DAY = 86400000;
 export const LIMITS = Object.freeze({
-  reads:3000000,writes:78000,ingress:0.76,updates:2000,api:8000,bytes:256*1024*1024,queue:256
+  reads:3000000,writes:78000,ingress:0.76,updates:2000,api:8000,bytes:256*1024*1024,queue:256,
+  controls:50,resumes:10,pauseNotices:300
 });
 export class BudgetError extends Error {
   constructor(daily=false) { super("budget"); this.daily=daily; }
@@ -33,6 +35,15 @@ export class Store {
     this.sql.exec("INSERT OR IGNORE INTO config VALUES (1,?, '{}')",this.scope);
   }
 
+  get service() {
+    if(!this.serviceCache) {
+      const cfg=this.run("SELECT scope,usage FROM config WHERE id=1");
+      if(cfg.scope!==this.scope) throw new Error("scope mismatch");
+      this.serviceCache=JSON.parse(cfg.usage).service||{};
+    }
+    return this.serviceCache;
+  }
+
   run(sql,...args) {
     const cursor=this.sql.exec(sql,...args);
     const rows=cursor.toArray();
@@ -54,7 +65,7 @@ export class Store {
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==this.scope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
-      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0});
+      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,controls:0,resumes:0,pauseNotices:0});
       const extra=this.outsideReads;
       m.read+=extra;
       const ratio=ingress ? LIMITS.ingress : 1;
@@ -66,7 +77,7 @@ export class Store {
       try {
         const result=fn(m);
         // Read-only rejection or maintenance check. Carry reads to the next tx.
-        if(m.write===beforeWrite && ((ingress && result==="limited") || result===SKIP)) {
+        if(m.write===beforeWrite && (result==="limited" || result===SKIP)) {
           this.outsideReads+=m.read-before;
           return result;
         }
@@ -82,9 +93,9 @@ export class Store {
   // Token buckets with fractional refill, all updates in the same SQLite transaction.
   take(key,capacity,period,onWait) {
     const now=this.now();
-    // The two global counters change on nearly every task. Store them in the
+    // Shared counters change on many tasks. Store them in the
     // existing budget commit. Seed from old rates exactly once on upgrade.
-    const shared=key==="out" || key==="global";
+    const shared=key==="out" || key==="global" || key==="pauseOut";
     const buckets=shared ? (this.meter.buckets??={}) : null;
     const r=buckets?.[key] ?? this.run("SELECT value,stamp FROM rates WHERE id=?",key);
     const left=r ? Math.min(capacity,r.value+Math.max(0,now-r.stamp)*capacity/period) : capacity;
@@ -103,12 +114,22 @@ export class Store {
       if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
       return "duplicate";
     }
+    const maintenance=control(x);
     return this.tx(m=>{
-      if((m.pending||0)>=LIMITS.queue) throw new BudgetError();
-      if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
-      if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,x.cmd==="/usage"?null:onWait)) return "limited";
-      if(!this.take("global",120,60000)) throw new BudgetError();
-      m.received++;
+      // Reserve a small, separately throttled lane even during ingress overload.
+      if(maintenance) {
+        if((m.pending||0)>=LIMITS.queue+8 || m.api>=LIMITS.api || this.sql.databaseSize>LIMITS.bytes)
+          throw new BudgetError();
+        const key=x.cmd==="/resume" && (m.resumes||0)<LIMITS.resumes ? "resumes" : "controls";
+        if((m[key]||0)>=LIMITS[key] || !this.take(key+":"+x.uid,10,60000)) return "limited";
+        m[key]=(m[key]||0)+1;
+      } else {
+        if((m.pending||0)>=LIMITS.queue) throw new BudgetError();
+        if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
+        if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,x.cmd==="/usage"?null:onWait)) return "limited";
+        if(!this.take("global",120,60000)) throw new BudgetError();
+        m.received++;
+      }
       this.run("INSERT INTO seen VALUES(?,?,?)",x.update,sig,this.now());
       // Only handle synchronous work here, never jump over an older job.
       if(!m.pending && inline && inline(x)) {
@@ -118,21 +139,25 @@ export class Store {
       }
       this.push(x);
       return "queued";
-    },true);
+    },!maintenance);
   }
 
   promote(row,job) {
     // Reuse only the sole active row. Otherwise normal tail insertion preserves order.
     if(this.meter.pending!==1) return false;
+    if(this.meter.service?.epoch) job.serviceEpoch=this.meter.service.epoch;
     this.run("UPDATE tasks SET data=?,tries=0 WHERE id=?",encode(job),row.id);
     return true;
   }
   push(data,delay=0) {
     const m=this.meter;
     if((m.pending||0)>=320) throw new QueueFull();
+    if(m.service?.epoch) data={...data,serviceEpoch:m.service.epoch};
     m.pending=(m.pending||0)+1;
+    // Prioritize new service commands in FIFO order, without changing retry deadlines.
+    const now=this.now(), due=control(data) ? 0 : now+delay;
     this.run("INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)",
-      this.now()+delay,this.now(),encode(data));
+      due,now,encode(data));
   }
   due() {
     return this.run("SELECT due FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1")?.due;
@@ -159,7 +184,7 @@ export class Store {
       this.now()+ms,attempt?1:0,row.id);
     return true;
   }
-  user(uid) {
+  user(uid,raw=false) {
     const row=this.run("SELECT thread,data FROM users WHERE uid=?",uid);
     if(!row) return;
     let user;
@@ -168,6 +193,15 @@ export class Store {
        !user.albums || typeof user.albums!=="object" || Array.isArray(user.albums)) throw new InvalidUser();
     if((user.thread??null)!==row.thread) throw new InvalidUser();
     this.loaded.set(user,row);
+    // Invalidate old buffers lazily, without a table sweep or touching trust/ban.
+    const epoch=this.service.epoch||0;
+    if(!raw && (user.serviceEpoch||0)!==epoch) {
+      user.pending=[];
+      user.albums={};
+      delete user.challenge;
+      if(!user.blockedUntil) delete user.creating;
+      user.serviceEpoch=epoch;
+    }
     return user;
   }
   lookup(thread) {
@@ -175,6 +209,7 @@ export class Store {
   }
   save(u) {
     const original=this.loaded.get(u), now=this.now();
+    if(!original && !u.lastActive && this.meter.service?.epoch) u.serviceEpoch=this.meter.service.epoch;
     if(original && original.thread===(u.thread??null)) {
       // Only unlinked accounts expire. Avoid updating the unique thread index
       // and lastActive on every ordinary message or read-only command.
@@ -204,7 +239,7 @@ export class Store {
           let u;
           try { u=JSON.parse(row.data); } catch { continue; }
           if(!u || u.uid!==row.uid) continue;
-          if(!u.lastActive) { this.save(u); continue; }
+          if(!u.lastActive) { u.lastActive=now; this.save(u); continue; }
           if(u.lastActive>now-30*DAY || u.thread || u.ban || u.closed || u.creating ||
               u.verified==="trusted" || u.verified>now || u.blockedUntil>now) continue;
           this.run("DELETE FROM users WHERE uid=? AND thread IS NULL",row.uid);
