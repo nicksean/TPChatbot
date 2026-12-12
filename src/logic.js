@@ -2,11 +2,14 @@ import {questions} from "./questions.js";
 import {DAY} from "./store.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
-function question() {
-  if (random(2)) return questions[random(questions.length)];
-  const a=1+random(20), b=1+random(15), sum=a+b;
+export function question(draw=random) {
+  if (draw(2)) return questions[draw(questions.length)];
+  // Skip the second pair (1 + 2) without retrying the draw.
+  const index=draw(20*15-1);
+  const pair=index===0 ? 0 : index+1;
+  const a=1+Math.floor(pair/15), b=1+pair%15, sum=a+b;
   return {question:a+" 加 "+b+" 等于几？",correct_answer:String(sum),
-    incorrect_answers:[sum-1,sum+1,sum+2+random(4)].map(String)};
+    incorrect_answers:[sum-1,sum+1,sum+2+draw(4)].map(String)};
 }
 const token = () => crypto.randomUUID().replaceAll("-","");
 const fresh = uid => ({uid,thread:null,epoch:1,verified:0,closed:false,ban:false,albums:{},pending:[]});

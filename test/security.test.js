@@ -3,6 +3,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { Engine,webhook } from "../src/bot.js";
+import { question } from "../src/logic.js";
+import { questions } from "../src/questions.js";
 import { telegram } from "../src/edge.js";
 import { register } from "../src/setup.js";
 import { DAY } from "../src/store.js";
@@ -792,4 +794,21 @@ test("GC uses the active queue index and its persisted interval survives cold st
   assert.equal(h.db.collect(),next);
   assert.equal(h.raw.prepare("SELECT total_changes() n").get().n,before);
   assert.equal(next,h.now()+300000);
+});
+
+test("removed quizzes stay out of both the fixed bank and generated additions",()=>{
+  const fixed=new Set(questions.map(q=>q.question));
+  assert.equal(fixed.size,11);
+  for(const text of ["正常人有几只眼睛？","1 加 2 等于几？","小狗发出的叫声通常是？","在天上飞的交通工具是什么？"])
+    assert.ok(!fixed.has(text));
+  const generated=new Set();
+  for(let i=0;i<299;i++){
+    const q=question(n=>{if(n===2 || n===4)return 0;assert.equal(n,299);return i;});
+    const [,a,b]=q.question.match(/^(\d+) 加 (\d+) 等于几？$/);
+    assert.equal(Number(q.correct_answer),Number(a)+Number(b));
+    generated.add(q.question);
+  }
+  assert.equal(generated.size,299);
+  for(let a=1;a<=20;a++) for(let b=1;b<=15;b++)
+    assert.equal(generated.has(a+" 加 "+b+" 等于几？"),a!==1 || b!==2);
 });
