@@ -21,6 +21,7 @@ async function main() {
       const method=url.pathname.split("/").pop();
       calls.push([method,await req.json()]);
       const result=method==="setWebhook"?true:
+        method==="getChatMember"?{user:{id:33},status:"administrator"}:
         method==="getWebhookInfo"?{url:origin+"/webhook"}:
         method==="forwardMessages"?[{message_id:81},{message_id:82}]:
         method==="createForumTopic"?{message_thread_id:32}:
@@ -68,6 +69,16 @@ async function main() {
     }
     for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessages");i++) await wait(50);
     assert.deepEqual(calls.find(c=>c[0]==="forwardMessages")?.[1].message_ids,[4,5]);
+    const usage=mid=>send({update_id:mid,message:{message_id:mid,chat:{id:-100123,type:"supergroup"},
+      from:{id:33},text:"/usage"}});
+    assert.equal((await usage(10)).status,200);
+    assert.equal((await usage(11)).status,200);
+    const reports=()=>calls.filter(([method,b])=>method==="sendMessage" && b.text?.includes("TPChatbot"));
+    for(let i=0;i<100&&!reports().length;i++) await wait(50);
+    assert.equal(reports().length,1);
+    assert.equal(reports()[0][1].chat_id,-100123);
+    assert.equal(calls.filter(([method])=>method==="getChatMember").length,1);
+    console.log("PASS workerd: admin usage report, live role check and rate limit");
     console.log("PASS workerd + SQLite DO: webhook, duplicate, quiz, callback, topic, pending forward, album alarm");
   } finally { await mf.dispose(); }
 }

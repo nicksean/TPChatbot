@@ -1,5 +1,5 @@
 import {telegram} from "./edge.js";
-import {Store, BudgetError, QueueFull, InvalidUser, DAY} from "./store.js";
+import {Store, BudgetError, QueueFull, InvalidUser, DAY, LIMITS} from "./store.js";
 import {Logic} from "./logic.js";
 export {webhook} from "./edge.js";
 
@@ -18,6 +18,7 @@ export class Engine extends Logic {
   // Serialize alarm changes. Always read the head after awaiting storage so
   // a concurrent admission cannot be stranded by a stale "queue empty" decision.
   schedule(mode) {
+    if(mode==="cover" && this.covering && this.covering===this.scheduling) return this.covering;
     const sync=async()=>{
       const storage=this.ctx.storage, prior=await storage.getAlarm(), now=this.now();
       if(mode==="cover") {
@@ -37,6 +38,11 @@ export class Engine extends Logic {
     };
     const job=(this.scheduling||Promise.resolve()).then(sync,sync);
     this.scheduling=job;
+    if(mode==="cover") {
+      this.covering=job;
+      const clear=()=>{ if(this.covering===job) this.covering=null; };
+      job.then(clear,clear);
+    }
     return job;
   }
   busy() {
@@ -46,8 +52,25 @@ export class Engine extends Logic {
   async accept(x) {
     try {
       if(this.paused>this.now()) return this.busy();
-      const status=this.db.admit(x);
-      if(status==="limited") return response(200);
+      let wait=0;
+      const status=this.db.admit(x,item=>{
+        try { return this.inlinePrivate(item); }
+        catch(e) {
+          // A malformed stored identity must be isolated by the normal job handler.
+          if(e instanceof InvalidUser) return false;
+          throw e;
+        }
+      },ms=>{wait=ms;});
+      const accepted=()=>wait ? new Response(null,{headers:{"X-Bucket-Wait":String(wait)}}) : response(200);
+      if(status==="limited") return accepted();
+      if(status==="handled") {
+        if(!this.gc || this.gc<=this.now()) this.gc=this.db.collect();
+        return accepted();
+      }
+      if(status==="delayed") {
+        await this.schedule("settle");
+        return accepted();
+      }
       if(status==="duplicate") {
         // A prior storage commit can succeed even if installing its alarm failed.
         if(!this.running) await this.schedule("repair");
@@ -57,7 +80,7 @@ export class Engine extends Logic {
       if(!this.running && !(this.resumeAt>this.now())) {
         this.ctx.waitUntil(this.drain(true).catch(()=>console.warn("drain_interrupted")));
       }
-      return response(200);
+      return accepted();
     } catch(e) {
       if(!(e instanceof BudgetError)) return response(503);
       this.paused=e.daily ? this.tomorrow() : this.now()+5000;
@@ -78,7 +101,7 @@ export class Engine extends Logic {
     // Alarm handlers have no pending watchdog on entry. Install one before I/O.
     if(!covered) await this.schedule("cover");
     try {
-      if(!this.gc || start-this.gc>=60000) { db.collect(); this.gc=start; }
+      if(!this.gc || start>=this.gc) this.gc=db.collect();
       for(let i=0;i<16 && this.now()-start<12000;i++) {
         if(i) row=db.next();
         if(!row || row.due>this.now()) break;
@@ -140,7 +163,7 @@ export class Engine extends Logic {
   }
   async call(method,body,write) {
     this.db.tx(m=>{
-      if(m.api>=8000) throw new BudgetError(true);
+      if(m.api>=LIMITS.api) throw new BudgetError(true);
       if(!this.db.take("out",24,1000)) throw new OutboundBusy();
       m.api++;
       if(write) this.db.run("UPDATE tasks SET phase='sending' WHERE id=?",write.id);
@@ -172,6 +195,12 @@ export class Engine extends Logic {
       if(role.retry || role.unknown) return retry(role.retry || 3);
       if(!role.ok) return fail("denied");
     }
+    if(x.type==="admin" && x.cmd==="/usage") {
+      const result=await this.call("sendMessage",{chat_id:this.group,text:this.usage()},row);
+      if(result.retry) return retry(result.retry);
+      if(!result.ok) return fail(result.unknown?"unknown":"failed");
+      return db.tx(()=>db.finish(row));
+    }
     if(x.type==="admin" && x.cmd==="/cleanup") return this.cleanup(row,x);
     if(x.type==="admin" && x.cmd==="/recover") return this.recover(row,x);
     if(["answer","private","admin"].includes(x.type)) {
@@ -180,6 +209,12 @@ export class Engine extends Logic {
       catch(e) { if(e instanceof InvalidUser) throw e; return retry(5); }
       if(!u) return fail("unmapped");
       db.tx(()=>{
+        if(x.type==="admin" && !x.cmd && !x.event && !x.group && this.canReply(u,x) &&
+          db.promote(row,{type:"send",uid:u.uid,epoch:u.epoch,thread:u.thread,actor:x.uid,ids:[x.mid]})) {
+          // Persist the initial mapping when importing a legacy conversation.
+          if(!u.lastActive) db.save(u);
+          return;
+        }
         db.finish(row);
         if(x.type==="private") {
           if(u.lastActive && (u.ban || (u.cooldown>this.now() && !u.closed))) return;
@@ -249,6 +284,25 @@ export class Engine extends Logic {
       }
       db.finish(row);
     });
+  }
+
+  usage() {
+    const db=this.db;
+    const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
+    const day=Math.floor(this.now()/DAY);
+    const today=m.day===day;
+    const date=new Date(day*DAY).toISOString().slice(0,10);
+    return [
+      "TPChatbot 用量 · "+date+" UTC",
+      "业务更新 "+(today?m.received:0)+" / "+LIMITS.updates,
+      "Telegram API 预算已用 "+(today?m.api:0)+" / "+LIMITS.api,
+      "SQL 估算读取 "+(today?m.read+db.outsideReads:0)+" / "+LIMITS.reads+" 行",
+      "SQL 估算写入 "+(today?m.write:0)+" / "+LIMITS.writes+" 行",
+      "暂停接收阈值 · 读 "+Math.floor(LIMITS.reads*LIMITS.ingress)+" 行，写 "+Math.floor(LIMITS.writes*LIMITS.ingress)+" 行",
+      "数据库 "+(db.sql.databaseSize/1048576).toFixed(2)+" / "+LIMITS.bytes/1048576+" MiB",
+      "其他待处理任务 "+Math.max(0,m.pending-1),
+      "仅本机器人应用估算，非账户账单。每日计数在 UTC 00:00 重置。"
+    ].join("\n");
   }
 
   releaseClaim(x) {

@@ -71,6 +71,18 @@ export class Logic {
     db.push({type:"quiz",uid:u.uid,token:u.challenge.token,question:q.question,opts});
   }
 
+  // Called inside admission only when there are no older tasks. Keep migration
+  // lookups and callback handling in the normal recoverable queue.
+  inlinePrivate(x) {
+    if(x.type!=="private" || this.env.LEGACY_MODE!=="fresh") return false;
+    const u=this.db.user(x.uid);
+    // Start new challenges only in the pump, after any storage backoff.
+    if(!u || (!u.ban && !trusted(u,this.now()) && !(u.challenge?.until>this.now()))) return false;
+    this.incoming(u,x);
+    this.db.save(u);
+    return true;
+  }
+
   incoming(u,x) {
     const db=this.db, now=this.now();
     if(u.ban) return;
@@ -164,6 +176,10 @@ export class Logic {
     }
   }
 
+  canReply(u,x) {
+    return !u.ban && !u.closed && x.mid>(u.lastControl||0);
+  }
+
   manage(u,x) {
     const db=this.db;
     if(x.event) {
@@ -175,7 +191,7 @@ export class Logic {
       return;
     }
     if(!x.cmd) {
-      if(!u.ban && !u.closed && x.mid>(u.lastControl||0)) this.route(u,x,x.uid);
+      if(this.canReply(u,x)) this.route(u,x,x.uid);
       return;
     }
     if(x.cmd==="/info") {

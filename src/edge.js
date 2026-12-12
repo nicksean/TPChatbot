@@ -5,7 +5,7 @@ import { setup } from "./setup.js";
 const recent = new WeakMap();
 const MAX_BODY = 256 * 1024;
 const id = n => Number.isSafeInteger(n) && n > 0;
-const commands = new Set(["/open","/close","/ban","/unban","/reset","/trust","/info","/cleanup"]);
+const commands = new Set(["/open","/close","/ban","/unban","/reset","/trust","/info","/cleanup","/usage"]);
 const ok = () => new Response("OK");
 const reject = status => new Response(null, {status});
 function configured(env) {
@@ -59,6 +59,10 @@ function normalize(u, env) {
       m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot)) return;
   if (cmd && !commands.has(cmd) && !recovery) return;
   if (thread !== 0 && !id(thread)) return;
+  if (cmd==="/usage") {
+    if(thread>1) return;
+    return {type:"admin",uid,mid,cmd};
+  }
   if (recovery) {
     if (thread > 1 || !id(Number(recovery[1]))) return;
     return {type:"admin",uid,mid,cmd,task:Number(recovery[1])};
@@ -101,18 +105,28 @@ export async function webhook(request, env) {
   try {
     let cache=recent.get(env);
     if(!cache) {
-      cache={ids:new Map(),until:0};
+      cache={ids:new Map(),buckets:new Map(),until:0};
       recent.set(env,cache);
     }
     const now=Date.now();
     if(cache.ids.get(u.update_id)>now) return ok();
+    // Only cache a *confirmed* empty DO bucket. Never cache access grants.
+    // Private messages, answers and usage queries have independent refill times.
+    const bucket=item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
+    if(bucket && cache.buckets.get(bucket)>now) return ok();
     if(cache.until>now) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
     const result=await stub.fetch("https://internal/accept", {method:"POST",
       body:JSON.stringify({...item, update:u.update_id})});
     if(result.status===200) {
+      const wait=Number(result.headers.get("X-Bucket-Wait"));
+      if(bucket && wait>0 && wait<=60000 && now+wait>Date.now()) {
+        if(cache.buckets.size>=512) cache.buckets.delete(cache.buckets.keys().next().value);
+        cache.buckets.set(bucket,now+wait);
+      }
       if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
       cache.ids.set(u.update_id,Date.now()+60000);
+      return ok();
     } else if(result.status===503) {
       const seconds=Number(result.headers.get("Retry-After"));
       if(seconds>0) cache.until=Date.now()+Math.min(60,seconds)*1000;

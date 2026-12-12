@@ -1,3 +1,4 @@
+import { LIMITS } from "./store.js";
 // Registration is a separate, authenticated operation. Never accept a destination
 // URL from form data, query parameters, forwarded headers or the browser.
 const production = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev$/;
@@ -213,7 +214,7 @@ export async function register(bot,request) {
     if (denied) return denied;
     // Strictly increasing signed page times consume all older proofs, even on rejection.
     if (issued<=(m.setup?.issued||0)) return reply("请刷新后重试。",403);
-    if (m.api>7998) return unavailable();
+    if (m.api+2>LIMITS.api) return unavailable();
     // Retain fingerprints across rotations so that rolling back secrets cannot reopen a used key.
     if (db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",key)) return closed();
     db.run("INSERT INTO used_setup_keys VALUES(?)",key);

@@ -667,3 +667,129 @@ test("persistent storage maintenance failure backs off without spinning on the h
   assert.equal(h.count("sendMessage"),1);
   assert.equal(await h.ctx.storage.getAlarm(),null);
 });
+
+test("usage requires General, allowlist and live group role; output has no identifiers",async()=>{
+  const h=rig();
+  const forwarded=h.admin(0,"/usage");forwarded.message.forward_origin={};
+  for(const msg of [forwarded,h.admin(0,"/usage",999),h.admin(81,"/usage"),h.pm(99,3,"","/usage")])
+    assert.equal(await h.request(msg),200);
+  assert.equal(h.stubCalls,0);
+  h.roles.delete(44);
+  await h.send(h.admin(1,"/usage",44));
+  assert.equal(h.count("sendMessage"),0);
+  await h.send(h.admin(0,"/usage"));
+  const sent=h.calls.find(c=>c.method==="sendMessage");
+  assert.equal(sent.chat_id,-100123);
+  assert.equal(sent.message_thread_id,undefined);
+  assert.match(sent.text,/UTC/);
+  assert.match(sent.text,/业务更新 2 \/ 2000/);
+  assert.match(sent.text,/SQL 估算写入/);
+  for(const secret of [h.env.SUPERGROUP_ID,h.env.ADMIN_IDS,h.env.BOT_TOKEN,h.env.WEBHOOK_SECRET,h.env.SETUP_SECRET])
+    assert.ok(!sent.text.includes(secret));
+});
+test("usage obeys its own cooldown, does not block moderation, rechecks permissions on retry",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  h.override=m=>m==="sendMessage"?{retry:10}:null;
+  await h.send(h.admin(0,"/usage"));
+  for(let i=0;i<20;i++) await h.request(h.admin(0,"/usage"));
+  assert.equal(h.stubCalls,1);
+  h.override=undefined;
+  await h.send(h.admin(81,"/ban"));assert.ok(h.db.user(11).ban);
+  h.roles.delete(33);h.advance(11000);h.restart();await h.pump();
+  assert.equal(h.calls.filter(c=>c.text?.includes("TPChatbot")).length,1);
+  h.roles.add(33);h.advance(50000);await h.send(h.admin(0,"/usage"));
+  assert.equal(h.calls.filter(c=>c.text?.includes("TPChatbot")).length,2);
+});
+test("Worker suppresses only a confirmed user's exhausted bucket and preserves auth and refill",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);
+  for(let i=1;i<=100;i++) assert.equal(await h.send(h.pm(11,i)),200);
+  assert.equal(h.stubCalls,45);
+  assert.equal(await h.request(h.pm(11,101),{auth:""}),403);
+  await h.send(h.pm(12,1));
+  assert.equal(h.stubCalls,46);
+  await h.send(h.answer(11,h.db.user(11).challenge));
+  assert.equal(h.stubCalls,47);
+  h.advance(1400);
+  await h.send(h.pm(11,102));
+  assert.equal(h.stubCalls,48);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,48);
+});
+test("warm and cold Worker instances both obey the shared DO bucket",async()=>{
+  const h=rig();
+  for(let i=1;i<=45;i++) await h.send(h.pm(11,i));
+  h.restart();
+  const request=new Request(origin+"/webhook",{method:"POST",headers:{
+    "Content-Type":"application/json","X-Telegram-Bot-Api-Secret-Token":h.env.WEBHOOK_SECRET
+  },body:JSON.stringify(h.pm(11,55))});
+  const result=await webhook(request,{...h.env});
+  assert.equal(result.status,200);assert.equal(result.headers.get("X-Bucket-Wait"),null);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,45);
+});
+test("shared buckets migrate from rates and roll back with config and job claims",()=>{
+  const h=rig();
+  h.raw.prepare("INSERT INTO rates VALUES ('out',1,?)").run(h.now());
+  assert.throws(()=>h.db.tx(()=>{
+    assert.equal(h.db.take("out",24,1000),true);
+    h.db.push({type:"notice",chat:11});
+    throw Error("rollback");
+  }));
+  assert.equal(h.db.next(),undefined);
+  h.db.tx(()=>assert.equal(h.db.take("out",24,1000),true));
+  h.restart();
+  h.db.tx(()=>assert.equal(h.db.take("out",24,1000),false));
+  assert.equal(h.db.run("SELECT value FROM rates WHERE id='out'").value,1);
+});
+test("ordinary private and admin delivery each insert one job, without rewriting the mapped user",async()=>{
+  const h=rig();h.seed(11,81);
+  h.raw.exec("CREATE TABLE audit(op TEXT); CREATE TRIGGER count_jobs AFTER INSERT ON tasks BEGIN INSERT INTO audit VALUES ('job'); END; CREATE TRIGGER count_users AFTER UPDATE ON users BEGIN INSERT INTO audit VALUES ('user'); END;");
+  h.advance(61000);
+  await h.send(h.pm(11,3));
+  await h.send(h.admin(81,"reply"));
+  assert.deepEqual(h.raw.prepare("SELECT op FROM audit").all().map(r=>r.op),["job","job"]);
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.count("copyMessage"),1);
+  assert.equal(h.count("getChatMember"),2);
+});
+test("pending controls keep priority and promoted replies still need live permission",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.admit({type:"admin",cmd:"/ban",uid:33,thread:81,mid:20,update:80});
+  await h.send(h.pm(11,1));assert.ok(h.db.user(11).ban);
+  assert.equal(h.count("forwardMessage"),0);
+  const b=rig();b.seed(12,82);
+  b.override=m=>{if(m==="getChatMember" && b.count(m)===2)b.roles.delete(33);};
+  await b.send(b.admin(82,"reply"));assert.equal(b.count("copyMessage"),0);
+});
+test("inline admission rolls back dedup, job and counters together on failure",async()=>{
+  const h=rig();h.seed(11,81);
+  const push=h.db.push.bind(h.db), x=h.pm(11,1);
+  h.db.push=job=>{push(job);throw Error("storage");};
+  assert.equal(await h.request(x),503);
+  assert.equal(h.db.next(),undefined);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,0);
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).received,0);
+  h.db.push=push;
+  assert.equal(await h.send(x),200);assert.equal(h.count("forwardMessage"),1);
+});
+test("banned traffic and buffered pending messages avoid unnecessary alarms",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.admin(81,"/ban"));
+  let writes=0;
+  const storage=h.ctx.storage,set=storage.setAlarm;
+  storage.setAlarm=async at=>{writes++;return set(at);};
+  await h.send(h.pm(11,1));assert.equal(writes,0);
+  h.seed(12,82);await h.send(h.pm(12,1,"album"));
+  assert.equal(writes,1);assert.equal(await storage.getAlarm(),h.now()+2000);
+  h.restart();h.advance(2100);await storage.deleteAlarm();await h.bot.drain();
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(await storage.getAlarm(),null);
+});
+test("GC uses the active queue index and its persisted interval survives cold starts",()=>{
+  const h=rig();
+  const plan=h.raw.prepare("EXPLAIN QUERY PLAN SELECT due FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1").all();
+  assert.ok(plan.some(row=>row.detail.includes("tasks_due")));
+  const next=h.db.collect();
+  h.restart();
+  const before=h.raw.prepare("SELECT total_changes() n").get().n;
+  assert.equal(h.db.collect(),next);
+  assert.equal(h.raw.prepare("SELECT total_changes() n").get().n,before);
+  assert.equal(next,h.now()+300000);
+});

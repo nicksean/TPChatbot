@@ -1,10 +1,14 @@
 export const DAY = 86400000;
+export const LIMITS = Object.freeze({
+  reads:3000000,writes:78000,ingress:0.76,updates:2000,api:8000,bytes:256*1024*1024,queue:256
+});
 export class BudgetError extends Error {
   constructor(daily=false) { super("budget"); this.daily=daily; }
 }
 export class QueueFull extends Error {}
 export class InvalidUser extends Error {}
 const encode = JSON.stringify;
+const SKIP=Symbol("no maintenance due");
 
 export class Store {
   constructor(ctx,env,now) {
@@ -12,6 +16,7 @@ export class Store {
     this.sql=ctx.storage.sql;
     this.now=now;
     this.outsideReads=0;
+    this.loaded=new WeakMap();
     this.scope=env.BOT_TOKEN.split(":")[0]+":"+env.SUPERGROUP_ID+":"+env.LEGACY_MODE;
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, scope TEXT, usage TEXT)",
@@ -22,7 +27,7 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY, sig TEXT UNIQUE, stamp INTEGER)",
       "CREATE INDEX IF NOT EXISTS seen_t ON seen(stamp)",
       "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, due INTEGER, born INTEGER, tries INTEGER, phase TEXT, data TEXT)",
-      "CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due)",
+      "CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due) WHERE due IS NOT NULL",
       "CREATE INDEX IF NOT EXISTS tasks_old ON tasks(born) WHERE due IS NULL"
     ]) this.sql.exec(ddl);
     this.sql.exec("INSERT OR IGNORE INTO config VALUES (1,?, '{}')",this.scope);
@@ -52,17 +57,16 @@ export class Store {
       if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0});
       const extra=this.outsideReads;
       m.read+=extra;
-      const ratio=ingress ? 0.76 : 1;
-      if(m.write>=78000*ratio || m.read>=3000000*ratio ||
-        (ingress && (m.received>=2000 || m.api>=8000))) throw new BudgetError(true);
-      if(ingress && this.sql.databaseSize>256*1024*1024) throw new BudgetError();
-      const before=m.read;
+      const ratio=ingress ? LIMITS.ingress : 1;
+      if(m.write>=LIMITS.writes*ratio || m.read>=LIMITS.reads*ratio ||
+        (ingress && (m.received>=LIMITS.updates || m.api>=LIMITS.api))) throw new BudgetError(true);
+      if(ingress && this.sql.databaseSize>LIMITS.bytes) throw new BudgetError();
+      const before=m.read, beforeWrite=m.write;
       this.meter=m;
       try {
         const result=fn(m);
-        // A rejected personal bucket has only read from storage. Avoid touching
-        // config on every throttled message; carry those reads to the next tx.
-        if(ingress && result==="limited") {
+        // Read-only rejection or maintenance check. Carry reads to the next tx.
+        if(m.write===beforeWrite && ((ingress && result==="limited") || result===SKIP)) {
           this.outsideReads+=m.read-before;
           return result;
         }
@@ -76,32 +80,53 @@ export class Store {
   }
 
   // Token buckets with fractional refill, all updates in the same SQLite transaction.
-  take(key,capacity,period) {
+  take(key,capacity,period,onWait) {
     const now=this.now();
-    const r=this.run("SELECT * FROM rates WHERE id=?",key);
+    // The two global counters change on nearly every task. Store them in the
+    // existing budget commit. Seed from old rates exactly once on upgrade.
+    const shared=key==="out" || key==="global";
+    const buckets=shared ? (this.meter.buckets??={}) : null;
+    const r=buckets?.[key] ?? this.run("SELECT value,stamp FROM rates WHERE id=?",key);
     const left=r ? Math.min(capacity,r.value+Math.max(0,now-r.stamp)*capacity/period) : capacity;
+    const remaining=left<1 ? left : left-1;
+    if(remaining<1 && onWait) onWait(Math.ceil((1-remaining)*period/capacity));
     if(left<1) return false;
-    this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
-      key,left-1,now);
+    if(shared) buckets[key]={value:remaining,stamp:now};
+    else this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+      key,remaining,now);
     return true;
   }
 
-  admit(x) {
+  admit(x,inline,onWait) {
     const sig=x.type==="answer" ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid;
-    // Avoid writes for duplicates and reject a configuration change before any lookup.
-    if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
-    if(this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig)) return "duplicate";
+    if(this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig)) {
+      if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
+      return "duplicate";
+    }
     return this.tx(m=>{
-      if((m.pending||0)>=256) throw new BudgetError();
-      if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000)) return "limited";
+      if((m.pending||0)>=LIMITS.queue) throw new BudgetError();
+      if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
+      if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,x.cmd==="/usage"?null:onWait)) return "limited";
       if(!this.take("global",120,60000)) throw new BudgetError();
       m.received++;
       this.run("INSERT INTO seen VALUES(?,?,?)",x.update,sig,this.now());
+      // Only handle synchronous work here, never jump over an older job.
+      if(!m.pending && inline && inline(x)) {
+        if(!m.pending) return "handled";
+        if(x.group && this.due()>this.now()) return "delayed";
+        return "queued";
+      }
       this.push(x);
       return "queued";
     },true);
   }
 
+  promote(row,job) {
+    // Reuse only the sole active row. Otherwise normal tail insertion preserves order.
+    if(this.meter.pending!==1) return false;
+    this.run("UPDATE tasks SET data=?,tries=0 WHERE id=?",encode(job),row.id);
+    return true;
+  }
   push(data,delay=0) {
     const m=this.meter;
     if((m.pending||0)>=320) throw new QueueFull();
@@ -135,25 +160,40 @@ export class Store {
     return true;
   }
   user(uid) {
-    const row=this.run("SELECT data FROM users WHERE uid=?",uid);
+    const row=this.run("SELECT thread,data FROM users WHERE uid=?",uid);
     if(!row) return;
     let user;
     try { user=JSON.parse(row.data); } catch { throw new InvalidUser(); }
     if(!user || user.uid!==uid || !Array.isArray(user.pending) ||
        !user.albums || typeof user.albums!=="object" || Array.isArray(user.albums)) throw new InvalidUser();
+    if((user.thread??null)!==row.thread) throw new InvalidUser();
+    this.loaded.set(user,row);
     return user;
   }
   lookup(thread) {
     return this.run("SELECT uid FROM users WHERE thread=?",thread)?.uid;
   }
   save(u) {
-    u.lastActive=this.now();
+    const original=this.loaded.get(u), now=this.now();
+    if(original && original.thread===(u.thread??null)) {
+      // Only unlinked accounts expire. Avoid updating the unique thread index
+      // and lastActive on every ordinary message or read-only command.
+      if(u.lastActive && (u.thread || now-u.lastActive<DAY) && encode(u)===original.data) return;
+      u.lastActive=now;
+      this.run("UPDATE users SET data=? WHERE uid=?",encode(u),u.uid);
+      this.loaded.delete(u);
+      return;
+    }
+    this.loaded.delete(u);
+    u.lastActive=now;
     this.run("INSERT INTO users VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET thread=excluded.thread,data=excluded.data",
       u.uid,u.thread||null,encode(u));
   }
   collect() {
     const now=this.now();
+    let next;
     this.tx(m=>{
+      if(m.nextGc>now) { next=m.nextGc; return SKIP; }
       // Sweep a bounded primary-key range. Keep mapped, banned and trusted
       // identities, and never erase data that legacy import would recreate.
       if (this.scope.endsWith(":fresh") && (!m.sweepAt || now-m.sweepAt>=3600000)) {
@@ -172,9 +212,13 @@ export class Store {
         m.sweep=rows.length===24?rows.at(-1).uid:0;
         m.sweepAt=now;
       }
+      const writes=m.write;
       this.run("DELETE FROM seen WHERE update_id IN (SELECT update_id FROM seen WHERE stamp<? ORDER BY stamp LIMIT 24)",now-2*DAY);
       this.run("DELETE FROM rates WHERE rowid IN (SELECT rowid FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24)",now-DAY);
       this.run("DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE due IS NULL AND born<? ORDER BY born LIMIT 16)",now-7*DAY);
+      // Keep bounded indexed deletes. Revisit backlog sooner. No maintenance alarm.
+      next=m.nextGc=now+(m.write-writes>=16?60000:300000);
     });
+    return next;
   }
 }
