@@ -133,4 +133,4 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 ## 许可与来源
 
-TPChatbot 基于 [Telegram Private Chatbot](https://github.com/sgipro/telegram_private_chatbot) 开发，保留原作者的 [MIT 许可及版权声明](./LICENSE)。
+TPChatbot 基于 [Telegram Private Chatbot](https://github.com/jikssha/telegram_private_chatbot) 开发，保留原作者的 [MIT 许可及版权声明](./LICENSE)。
