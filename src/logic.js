@@ -105,8 +105,9 @@ export class Logic {
 
   answer(u,x) {
     const c=u.challenge;
-    let text="验证无效或已过期，请重发消息。";
+    let changed=false, text="验证无效或已过期，请重发消息。";
     if(!u.ban && !u.closed && c && c.token===x.token && c.mid===x.mid && c.until>this.now()) {
+      changed=true;
       if(x.choice===c.correct) {
         text="验证通过";
         const days=Number(this.env.VERIFIED_DAYS);
@@ -125,6 +126,7 @@ export class Logic {
     }
     if(!u.ban) this.db.push({type:"answerNotice",cb:x.cb,text});
     if(text==="验证通过") this.release(u);
+    return changed;
   }
 
   release(u) {

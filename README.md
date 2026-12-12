@@ -153,6 +153,13 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 **免费用量说明。** 每个机器人每天最多接收 2,000 条新业务更新、发起 8,000 次 Telegram API 调用。消息和按钮均计入更新。网页注册每次预留两次 API 调用。首页查询复用同一个 DO，错误签名在 Worker 边缘拒绝。SQL 读写预算分别为 300 万行与 7.8 万行，接收新消息在预算约 76% 处提前停止，为积压任务留余量。数据库超过 256 MiB 时暂停接收。以上均为应用侧保护，不能覆盖同一账户的其他项目、全部平台开销或账户改为付费计划后的账单。达到上限可能导致服务暂停，Telegram 重投也有时限。
 
+**异常处理与 DO 用量**
+
+- 注册前，同一 Worker 实例每 10 秒最多向 DO 查询 6 次安装状态。注册成功后，实例会缓存关闭状态。新实例仍可能查询一次，删除 `SETUP_SECRET` 可完全跳过安装查询。
+- 同一实例会短暂记住最近 256 个已确认更新的编号，最长 60 秒。跨实例去重由 SQLite 负责。实例缓存和访问限制会随实例回收而重置。
+- 队列空闲时取消闹钟。遇到本地发送限速时暂停一秒，不消耗投递重试次数。异常任务最多重试 3 次，结果不明的写操作不会自动重发。Telegram 明确拒绝创建话题后，待发编号会清空，请核对情况后重新发送。
+- 达到接收预算时，未接收的新请求返回 503，同一实例最多缓存 60 秒的暂停状态。已入队任务可使用预留预算。处理预算用尽时等待 UTC 次日恢复。持续性存储错误会延长等待时间，请在 Cloudflare 检查 DO 请求、存储读写和报错记录。
+
 官方说明见 [GitHub 连接部署](https://developers.cloudflare.com/workers/ci-cd/builds/)、[部署按钮](https://developers.cloudflare.com/workers/platform/deploy-buttons/)、[免费 DO 额度](https://developers.cloudflare.com/durable-objects/platform/pricing/)和 [Telegram Webhook](https://core.telegram.org/bots/api#setwebhook)。
 
 ## 许可与来源

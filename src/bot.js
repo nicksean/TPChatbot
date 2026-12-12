@@ -1,8 +1,9 @@
 import {telegram} from "./edge.js";
-import {Store, BudgetError, QueueFull, DAY} from "./store.js";
+import {Store, BudgetError, QueueFull, InvalidUser, DAY} from "./store.js";
 import {Logic} from "./logic.js";
 export {webhook} from "./edge.js";
 
+class OutboundBusy extends Error {}
 const response = status => new Response(null,{status});
 export class Engine extends Logic {
   constructor(ctx,env,now=Date.now,api=telegram) {
@@ -14,91 +15,136 @@ export class Engine extends Logic {
     this.api=api;
     this.db=new Store(ctx,env,now);
   }
-  async arm(at) {
-    const storage=this.ctx.storage;
-    const prior=await storage.getAlarm();
-    if(prior===null || prior>at) await storage.setAlarm(at);
+  // Serialize alarm changes. Always read the head after awaiting storage so
+  // a concurrent admission cannot be stranded by a stale "queue empty" decision.
+  schedule(mode) {
+    const sync=async()=>{
+      const storage=this.ctx.storage, prior=await storage.getAlarm(), now=this.now();
+      if(mode==="cover") {
+        // One watchdog for a whole batch, including its outbound requests.
+        const at=this.resumeAt>now ? this.resumeAt : now+30000;
+        if(prior===null || prior>at || prior<now+1000) await storage.setAlarm(at);
+        return;
+      }
+      if(mode==="repair" && prior!==null) return;
+      const due=this.db.due();
+      if(due===undefined) {
+        if(prior!==null) await storage.deleteAlarm();
+        return;
+      }
+      const at=Math.max(now+100,this.resumeAt||0,due);
+      if(prior!==at) await storage.setAlarm(at);
+    };
+    const job=(this.scheduling||Promise.resolve()).then(sync,sync);
+    this.scheduling=job;
+    return job;
+  }
+  busy() {
+    const seconds=Math.max(1,Math.ceil((this.paused-this.now())/1000));
+    return new Response(null,{status:503,headers:{"Retry-After":String(seconds)}});
   }
   async accept(x) {
     try {
-      if(this.paused>this.now()) return response(503);
+      if(this.paused>this.now()) return this.busy();
       const status=this.db.admit(x);
-      if(status==="queued" || (status==="duplicate" && this.db.next())) {
-        await this.arm(this.now()+2000);
-        this.ctx.waitUntil(this.drain());
+      if(status==="limited") return response(200);
+      if(status==="duplicate") {
+        // A prior storage commit can succeed even if installing its alarm failed.
+        if(!this.running) await this.schedule("repair");
+        return response(200);
+      }
+      await this.schedule("cover");
+      if(!this.running && !(this.resumeAt>this.now())) {
+        this.ctx.waitUntil(this.drain(true).catch(()=>console.warn("drain_interrupted")));
       }
       return response(200);
     } catch(e) {
-      if(e instanceof BudgetError) this.paused=this.now()+5000;
-      return response(503);
+      if(!(e instanceof BudgetError)) return response(503);
+      this.paused=e.daily ? this.tomorrow() : this.now()+5000;
+      return this.busy();
     }
   }
-  async drain() {
-    if(this.running) return this.running;
-    this.running=this.pump().finally(()=>{ this.running=null; });
+  tomorrow() { return this.now()+DAY-this.now()%DAY+1000; }
+  drain(covered=false) {
+    if(!this.running) this.running=this.pump(covered).finally(()=>{ this.running=null; });
     return this.running;
   }
-  async pump() {
+  async pump(covered) {
     const db=this.db, start=this.now();
     if(this.env.FREE_PLAN_CONFIRMED!=="yes" ||
        db.run("SELECT scope FROM config WHERE id=1").scope!==db.scope) return;
-    let delay=0;
+    let row=db.next();
+    if(!row || row.due>start || this.resumeAt>start) return this.schedule("settle");
+    // Alarm handlers have no pending watchdog on entry. Install one before I/O.
+    if(!covered) await this.schedule("cover");
     try {
-      if(!this.gc || start-this.gc>60000) { db.collect(); this.gc=start; }
+      if(!this.gc || start-this.gc>=60000) { db.collect(); this.gc=start; }
       for(let i=0;i<16 && this.now()-start<12000;i++) {
-        const row=db.next();
+        if(i) row=db.next();
         if(!row || row.due>this.now()) break;
-        // Arm a watchdog before network I/O. An interrupted write is never sent twice.
-        await this.arm(this.now()+20000);
         try { await this.step(row); }
         catch(e) {
-          if(!(e instanceof QueueFull)) throw e;
-          // Fan-out hit the safety cap. The transaction rolled back; don't
-          // leave the oldest task blocking every other queued operation.
-          db.tx(()=>{
-            const current=db.run("SELECT * FROM tasks WHERE id=?",row.id);
-            if(!current || current.due===null) return;
-            if(current.phase==="sending") {
-              const job=JSON.parse(current.data);
-              db.finish(current,"unknown");
-              if(job.type==="create") {
-                const u=db.user(job.uid);
-                if(u?.creating===job.ticket) {
-                  u.blockedUntil=this.now()+7*DAY;
-                  u.pending=[];
-                  db.save(u);
-                }
-              } else this.releaseClaim(job);
-            }
-            else {
-              db.finish(current,"capacity");
-              this.releaseClaim(JSON.parse(current.data));
-            }
-          });
+          if(e instanceof OutboundBusy) {
+            // No network request took place. Pause this batch without consuming
+            // the job's delivery retries or churning every other task.
+            this.resumeAt=this.now()+1000;
+            break;
+          }
+          if(e instanceof BudgetError) throw e;
+          this.recoverStep(row,e);
         }
       }
+      this.storageFailures=0;
     } catch(e) {
       if(e instanceof BudgetError) {
-        const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
-        delay=m.write>=78000 || m.read>=3000000 || m.api>=8000 ?
-          DAY-this.now()%DAY+1000 : 10000;
+        this.resumeAt=e.daily ? this.tomorrow() : this.now()+10000;
       } else {
+        this.storageFailures=Math.min((this.storageFailures||0)+1,7);
+        this.resumeAt=this.now()+Math.min(3600000,60000*2**(this.storageFailures-1));
+        this.paused=Math.max(this.paused||0,this.resumeAt);
         console.warn("worker_storage_error");
-        delay=15000;
       }
     }
-    const next=db.next();
-    if(next) await this.arm(Math.max(this.now()+Math.max(50,delay),next.due));
+    await this.schedule("settle");
+  }
+  recoverStep(row,error) {
+    const db=this.db;
+    db.tx(()=>{
+      const current=db.run("SELECT * FROM tasks WHERE id=?",row.id);
+      if(!current || current.due===null) return;
+      let job;
+      try { job=JSON.parse(current.data); } catch { /* quarantine below */ }
+      if(!job || typeof job.type!=="string" || error instanceof InvalidUser)
+        return db.finish(current,"invalid");
+      // Check the committed phase, not the pre-I/O snapshot. Never repeat an
+      // ambiguous write, even if recording its result failed.
+      if(current.phase==="sending") {
+        if(!(error instanceof QueueFull) && db.meter.pending<319)
+          return this.fail(current,job,"unknown");
+        db.finish(current,"unknown");
+        if(job.type==="create") {
+          const u=db.user(job.uid);
+          if(u?.creating===job.ticket) {
+            u.blockedUntil=this.now()+7*DAY;
+            u.pending=[];
+            db.save(u);
+          }
+        } else this.releaseClaim(job);
+      } else if(error instanceof QueueFull) {
+        db.finish(current,"capacity");
+        this.releaseClaim(job);
+      } else {
+        if(!db.defer(current,5000*2**current.tries)) this.releaseClaim(job);
+      }
+    });
   }
   async call(method,body,write) {
-    const allowed=this.db.tx(m=>{
-      if(m.api>=8000) throw new BudgetError();
-      if(!this.db.take("out",24,1000)) return;
+    this.db.tx(m=>{
+      if(m.api>=8000) throw new BudgetError(true);
+      if(!this.db.take("out",24,1000)) throw new OutboundBusy();
       m.api++;
       if(write) this.db.run("UPDATE tasks SET phase='sending' WHERE id=?",write.id);
-      return true;
     });
-    if(!allowed) return {retry:1};
     return this.api(this.env,method,body);
   }
   async role(uid) {
@@ -119,7 +165,8 @@ export class Engine extends Logic {
     });
     if(row.phase==="sending") return fail("unknown");
     if(this.now()-row.born>DAY) return fail("expired");
-    const actor=x.type==="admin" ? x.uid : x.actor;
+    // Flush only constructs a local send job. Recheck the actor at actual delivery.
+    const actor=x.type==="admin" ? x.uid : x.type==="flush" ? 0 : x.actor;
     if(actor) {
       const role=await this.role(actor);
       if(role.retry || role.unknown) return retry(role.retry || 3);
@@ -130,18 +177,23 @@ export class Engine extends Logic {
     if(["answer","private","admin"].includes(x.type)) {
       let u;
       try { u=await this.load(x.uid,x.thread); }
-      catch { return retry(5); }
+      catch(e) { if(e instanceof InvalidUser) throw e; return retry(5); }
       if(!u) return fail("unmapped");
       db.tx(()=>{
         db.finish(row);
-        if(x.type==="private") this.incoming(u,x);
-        else if(x.type==="answer") this.answer(u,x);
-        else this.manage(u,x);
+        if(x.type==="private") {
+          if(u.lastActive && (u.ban || (u.cooldown>this.now() && !u.closed))) return;
+          this.incoming(u,x);
+        } else if(x.type==="answer") {
+          if(!this.answer(u,x)) return;
+        } else this.manage(u,x);
         db.save(u);
       });
       return;
     }
-    const u=db.user(x.uid || x.chat || 0);
+    // Callback acknowledgements, deletions and group notices need no user lookup.
+    const uid=x.type==="notice" ? x.chat : x.uid;
+    const u=uid>0 && !["answerNotice","answered"].includes(x.type) ? db.user(uid) : undefined;
     if(x.type==="flush") {
       db.tx(()=>{
         db.finish(row);
@@ -204,8 +256,14 @@ export class Engine extends Logic {
     if(!["create","quiz","flush"].includes(x.type)) return;
     const u=db.user(x.uid);
     if(!u) return;
-    if(x.type==="create" && u.creating===x.ticket) delete u.creating;
-    if(x.type==="quiz" && u.challenge?.token===x.token) delete u.challenge;
+    if(x.type==="create" && u.creating===x.ticket) {
+      delete u.creating;
+      u.pending=[];
+    }
+    if(x.type==="quiz" && u.challenge?.token===x.token) {
+      delete u.challenge;
+      u.pending=[];
+    }
     if(x.type==="flush") delete u.albums[x.k];
     db.save(u);
   }

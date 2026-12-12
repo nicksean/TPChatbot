@@ -1,6 +1,9 @@
 export const DAY = 86400000;
-export class BudgetError extends Error {}
+export class BudgetError extends Error {
+  constructor(daily=false) { super("budget"); this.daily=daily; }
+}
 export class QueueFull extends Error {}
+export class InvalidUser extends Error {}
 const encode = JSON.stringify;
 
 export class Store {
@@ -51,10 +54,18 @@ export class Store {
       m.read+=extra;
       const ratio=ingress ? 0.76 : 1;
       if(m.write>=78000*ratio || m.read>=3000000*ratio ||
-        (ingress && (m.received>=2000 || m.api>=8000 || this.sql.databaseSize>256*1024*1024))) throw new BudgetError();
+        (ingress && (m.received>=2000 || m.api>=8000))) throw new BudgetError(true);
+      if(ingress && this.sql.databaseSize>256*1024*1024) throw new BudgetError();
+      const before=m.read;
       this.meter=m;
       try {
         const result=fn(m);
+        // A rejected personal bucket has only read from storage. Avoid touching
+        // config on every throttled message; carry those reads to the next tx.
+        if(ingress && result==="limited") {
+          this.outsideReads+=m.read-before;
+          return result;
+        }
         m.read++;
         m.write+=2;
         this.sql.exec("UPDATE config SET usage=? WHERE id=1",encode(m));
@@ -98,6 +109,9 @@ export class Store {
     this.run("INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)",
       this.now()+delay,this.now(),encode(data));
   }
+  due() {
+    return this.run("SELECT due FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1")?.due;
+  }
   next() {
     return this.run("SELECT * FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1");
   }
@@ -105,7 +119,7 @@ export class Store {
     this.meter.pending--;
     if(failure) {
       // Retain only delivery references, never the callback, question or message body.
-      const {type,uid,ids,mid,thread,update,ticket}=JSON.parse(row.data);
+      const {type,uid,ids,mid,thread,update,ticket}=failure==="invalid" ? {} : JSON.parse(row.data);
       this.run("UPDATE tasks SET due=NULL,phase=?,data=? WHERE id=?",failure,
         encode({type,uid,ids,mid,thread,update,ticket}),row.id);
       console.warn("delivery_"+failure, row.id);
@@ -122,7 +136,12 @@ export class Store {
   }
   user(uid) {
     const row=this.run("SELECT data FROM users WHERE uid=?",uid);
-    return row && JSON.parse(row.data);
+    if(!row) return;
+    let user;
+    try { user=JSON.parse(row.data); } catch { throw new InvalidUser(); }
+    if(!user || user.uid!==uid || !Array.isArray(user.pending) ||
+       !user.albums || typeof user.albums!=="object" || Array.isArray(user.albums)) throw new InvalidUser();
+    return user;
   }
   lookup(thread) {
     return this.run("SELECT uid FROM users WHERE thread=?",thread)?.uid;
@@ -142,7 +161,9 @@ export class Store {
         const rows=cursor.toArray();
         m.read+=cursor.rowsRead;
         for(const row of rows) {
-          const u=JSON.parse(row.data);
+          let u;
+          try { u=JSON.parse(row.data); } catch { continue; }
+          if(!u || u.uid!==row.uid) continue;
           if(!u.lastActive) { this.save(u); continue; }
           if(u.lastActive>now-30*DAY || u.thread || u.ban || u.closed || u.creating ||
               u.verified==="trusted" || u.verified>now || u.blockedUntil>now) continue;

@@ -1,5 +1,8 @@
 import { setup } from "./setup.js";
 
+// Best effort only, scoped to one environment. The DO remains authoritative.
+// Never acknowledge a duplicate here until its earlier admission succeeded.
+const recent = new WeakMap();
 const MAX_BODY = 256 * 1024;
 const id = n => Number.isSafeInteger(n) && n > 0;
 const commands = new Set(["/open","/close","/ban","/unban","/reset","/trust","/info","/cleanup"]);
@@ -96,10 +99,48 @@ export async function webhook(request, env) {
   const item = normalize(u, env);
   if (!item) return ok();
   try {
+    let cache=recent.get(env);
+    if(!cache) {
+      cache={ids:new Map(),until:0};
+      recent.set(env,cache);
+    }
+    const now=Date.now();
+    if(cache.ids.get(u.update_id)>now) return ok();
+    if(cache.until>now) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
-    return await stub.fetch("https://internal/accept", {method:"POST",
+    const result=await stub.fetch("https://internal/accept", {method:"POST",
       body:JSON.stringify({...item, update:u.update_id})});
+    if(result.status===200) {
+      if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
+      cache.ids.set(u.update_id,Date.now()+60000);
+    } else if(result.status===503) {
+      const seconds=Number(result.headers.get("Retry-After"));
+      if(seconds>0) cache.until=Date.now()+Math.min(60,seconds)*1000;
+    }
+    return result;
   } catch { return reject(503); }
+}
+
+async function apiResponse(r) {
+  const max=512*1024;
+  if(Number(r.headers.get("content-length"))>max) {
+    r.body?.cancel().catch(()=>{});
+    throw Error("response size");
+  }
+  const reader=r.body.getReader(), decoder=new TextDecoder("utf-8",{fatal:true});
+  let bytes=0, data="";
+  try {
+    for(;;) {
+      const {done,value}=await reader.read();
+      if(done) return JSON.parse(data+decoder.decode());
+      bytes+=value.byteLength;
+      if(bytes>max) throw Error("response size");
+      data+=decoder.decode(value,{stream:true});
+    }
+  } catch(e) {
+    reader.cancel().catch(()=>{});
+    throw e;
+  }
 }
 
 // Never follow redirects, log URLs or retry a write with an ambiguous outcome.
@@ -111,13 +152,22 @@ export async function telegram(env, method, body) {
       method:"POST",redirect:"manual",headers:{"content-type":"application/json"},
       body:JSON.stringify(body),signal:controller.signal
     });
-    if (r.status >= 300 && r.status < 400) return {blocked:true};
-    const j = await r.json();
-    if (r.ok && j.ok === true) return {ok:true, result:j.result};
-    if (r.status === 429 || j.error_code === 429) {
-      return {retry:Math.max(1, Math.ceil(Number(j.parameters?.retry_after) || 5))};
+    if (r.status >= 300 && r.status < 400) {
+      r.body?.cancel().catch(()=>{});
+      return {blocked:true};
     }
-    if (j.ok!==false || r.status >= 500 || r.status === 408 || j.error_code >= 500) return {unknown:true};
+    if (r.status>=500 || r.status===408) {
+      r.body?.cancel().catch(()=>{});
+      return {unknown:true};
+    }
+    const j=await apiResponse(r);
+    if (r.ok && j.ok === true) return {ok:true, result:j.result};
+    if (j.ok!==false || j.error_code>=500) return {unknown:true};
+    if (r.status === 429 || j.error_code === 429) {
+      const seconds=Number(j.parameters?.retry_after ?? 5);
+      return Number.isSafeInteger(seconds) && seconds>0 && seconds<=86400 ?
+        {retry:seconds} : {unknown:true};
+    }
     return {missing: /(?:message thread|forum topic|thread|topic) (?:not found|deleted)/i.test(j.description || "")};
   } catch { return {unknown:true}; }
   finally { clearTimeout(timer); }

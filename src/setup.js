@@ -119,6 +119,19 @@ async function authorized(request, secret, target) {
 
 // Only a confirmed, permanent lock may be cached. Never cache an open decision.
 const locked = new WeakSet();
+const visits = new WeakMap();
+function allowPage(env) {
+  // Limit public status reads without adding an IP table or another binding.
+  const now=Date.now();
+  let burst=visits.get(env);
+  if (!burst || burst.reset<=now) {
+    burst={left:6,reset:now+10000};
+    visits.set(env,burst);
+  }
+  if (!burst.left) return false;
+  burst.left--;
+  return true;
+}
 function enabled(env) {
   return env.DISABLE_WEBHOOK_SETUP!=="yes" && /^[0-9a-f]{32}$/.test(env.SETUP_SECRET || "") &&
     env.SETUP_SECRET!==env.WEBHOOK_SECRET?.toLowerCase();
@@ -144,6 +157,7 @@ export async function setup(request,url,env,ready) {
   if (!target || url.search) return reply("请使用正式的 HTTPS Worker 地址，不要附加参数。",400);
   if (!ready) return unavailable();
   const post=request.method==="POST";
+  if (!post && !allowPage(env)) return reply("访问频繁，请在 10 秒后刷新。",429);
   if (post && (request.headers.get("Origin")!==url.origin ||
       !await authorized(request,env.SETUP_SECRET,target) || !await emptyRequest(request))) {
     return reply("验证失败或页面已过期。请刷新后使用独立的安装密钥。",403);

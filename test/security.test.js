@@ -19,7 +19,7 @@ function rig(legacy=false) {
       raw.prepare("SELECT changes() AS n").get().n:0};
   }};
   const ctx={pending:[],waitUntil(p){this.pending.push(p);},storage:{
-    sql,async getAlarm(){return alarm;},async setAlarm(at){alarm=at;},
+    sql,async getAlarm(){return alarm;},async setAlarm(at){alarm=at;},async deleteAlarm(){alarm=null;},
     transactionSync(f) {
       raw.exec("BEGIN");
       try {const result=f();raw.exec("COMMIT");return result;}
@@ -191,8 +191,8 @@ test("global and per user token buckets refill by time",()=>{
   h.advance(1400);assert.equal(h.db.admit({type:"private",uid:11,mid:50,update:50}),"queued");
   h.db.tx(()=>{for(let i=0;i<8;i++) assert.ok(h.db.take("callback",8,60000));assert.equal(h.db.take("callback",8,60000),false);});
 });
-test("admission, row and storage budgets fail closed; UTC day resets",async()=>{
-  const h=rig();h.db.tx(m=>m.received=2000);assert.equal(await h.request(h.pm(11,1)),503);
+test("admission, row and storage budgets fail closed; UTC day resets",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.db.tx(m=>m.received=2000);assert.equal(await h.request(h.pm(11,1)),503);
   h.advance(DAY);assert.equal(await h.send(h.pm(11,2)),200);
   h.db.tx(m=>m.write=60000);assert.equal(await h.request(h.pm(11,3)),503);
   h.advance(DAY);h.ctx.storage.sql.databaseSize=300*1024*1024;assert.equal(await h.request(h.pm(11,4)),503);
@@ -239,7 +239,7 @@ test("failed state transaction rolls back consumed task and authorization togeth
   const previous=h.db.save;h.db.save=()=>{throw new Error("storage failure");};
   await h.request(h.answer(11,c));await Promise.all(h.ctx.pending);
   assert.equal(h.db.user(11).verified,0);assert.equal(h.count("forwardMessage"),0);
-  h.db.save=previous;await h.pump();
+  h.db.save=previous;h.advance(5000);await h.pump();
   assert.equal(h.count("forwardMessage"),1);
 });
 test("GC respects dedup horizon; shared API and read budgets pause new work",async()=>{
@@ -494,4 +494,176 @@ test("empty stream accepted by setup, non-empty stream with false zero length re
     assert.equal(result.status,body?403:200);
   }
   assert.equal(h.stubCalls,1);
+});
+
+test("idle queues cancel watchdogs and 429 schedules only the actual retry",async()=>{
+  const h=rig(),storage=h.ctx.storage;h.seed(11,81);
+  await h.send(h.pm(11,1));
+  assert.equal(await storage.getAlarm(),null);
+  h.override=m=>m==="forwardMessage" && h.count(m)===2?{retry:120}:null;
+  await h.send(h.pm(11,2));
+  assert.equal(await storage.getAlarm(),h.now()+120000);
+  h.restart();h.advance(120000);await storage.deleteAlarm();await h.bot.drain();
+  assert.equal(h.count("forwardMessage"),3);
+  assert.equal(await storage.getAlarm(),null);
+});
+test("unexpected alarm write failure does not lose committed work or duplicate delivery",async()=>{
+  const h=rig(),storage=h.ctx.storage,x=h.pm(11,1);
+  const original=storage.setAlarm;
+  storage.setAlarm=async()=>{throw Error("storage");};
+  assert.equal(await h.request(x),503);
+  assert.ok(h.db.next());
+  storage.setAlarm=original;
+  assert.equal(await h.request(x),200);
+  assert.ok(await storage.getAlarm());
+  h.advance(100);await storage.deleteAlarm();await h.bot.drain();
+  assert.equal(h.count("sendMessage"),1);
+  assert.equal(await storage.getAlarm(),null);
+});
+test("daily budget replaces the watchdog with UTC reset, then resumes pending work",async()=>{
+  const h=rig(),storage=h.ctx.storage;
+  h.db.tx(m=>{h.db.push({type:"notice",chat:11,text:"test"});m.api=8000;});
+  await h.bot.drain();
+  assert.equal(h.calls.length,0);
+  const at=await storage.getAlarm();
+  assert.equal(at,Math.floor(h.now()/DAY+1)*DAY+1000);
+  h.advance(at-h.now());h.restart();await storage.deleteAlarm();await h.bot.drain();
+  assert.equal(h.count("sendMessage"),1);
+  assert.equal(await storage.getAlarm(),null);
+});
+test("broken job is isolated, a healthy job runs, repeated faults stop after three retries",async()=>{
+  const h=rig(),storage=h.ctx.storage;
+  h.db.tx(()=>{
+    for(const chat of [10,11,12]) h.db.push({type:"notice",chat,text:"test"});
+  });
+  h.raw.exec("UPDATE tasks SET data='{' WHERE id=1");
+  const step=h.bot.step.bind(h.bot);
+  h.bot.step=row=>{if(row.id===2) throw Error("failure");return step(row);};
+  await h.bot.drain();
+  assert.deepEqual(h.failures(),["invalid"]);
+  assert.equal(h.count("sendMessage"),1);assert.equal(h.calls[0].chat_id,12);
+  for(const delay of [5000,10000,20000]){
+    assert.equal(await storage.getAlarm(),h.now()+delay);
+    h.advance(delay);await storage.deleteAlarm();await h.bot.drain();
+  }
+  assert.deepEqual(h.failures(),["invalid","exhausted"]);
+  assert.equal(await storage.getAlarm(),null);
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).pending,0);
+});
+test("exception after outbound claim never repeats the write",async()=>{
+  const h=rig();h.seed(11,81);
+  h.override=method=>{if(method==="forwardMessage")throw Error("interrupted");};
+  await h.send(h.pm(11,1));
+  h.restart();h.advance(60000);await h.bot.drain();
+  assert.equal(h.count("sendMessage"),1);
+  assert.equal(h.count("forwardMessage"),1);
+  assert.deepEqual(h.failures(),["unknown"]);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("new admissions during outbound I/O use one pump and leave no alarm",async()=>{
+  const h=rig();h.seed(11,81);
+  const started=Promise.withResolvers(), release=Promise.withResolvers();
+  h.override=method=>{
+    if(method==="forwardMessage" && h.count(method)===1) {started.resolve();return release.promise;}
+  };
+  await h.request(h.pm(11,1));await started.promise;
+  await Promise.all([2,3,4].map(mid=>h.request(h.pm(11,mid))));
+  assert.equal(h.count("forwardMessage"),1);
+  release.resolve({ok:true,result:{message_id:91,message_thread_id:81,chat:{id:-100123}}});
+  await h.pump();assert.equal(h.count("forwardMessage"),4);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("edge suppresses confirmed replays but authenticates first and expires entries",async t=>{
+  const h=rig(),x=h.pm(11,1);t.mock.method(Date,"now",h.now);
+  assert.equal(await h.send(x),200);
+  for(let i=0;i<100;i++) assert.equal(await h.request(x),200);
+  assert.equal(await h.request(x,{auth:""}),403);
+  assert.equal(h.stubCalls,1);
+  h.advance(60001);assert.equal(await h.request(x),200);
+  assert.equal(h.stubCalls,2);assert.equal(h.count("sendMessage"),1);
+});
+test("budget backpressure rejects at the edge without falsely acknowledging an update",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);
+  h.db.tx(m=>m.received=2000);
+  const ev=h.pm(11,1);
+  for(let i=0;i<50;i++) assert.equal(await h.request(ev),503);
+  assert.equal(h.stubCalls,1);
+  h.advance(DAY);assert.equal(await h.send(ev),200);
+  assert.equal(h.stubCalls,2);assert.equal(h.count("sendMessage"),1);
+});
+test("rejected user bucket makes no SQL writes",()=>{
+  const h=rig();
+  for(let i=1;i<=45;i++) h.db.admit({type:"private",uid:11,mid:i,update:i});
+  const changes=()=>h.raw.prepare("SELECT total_changes() n").get().n;
+  const before=changes();
+  for(let i=46;i<=100;i++) assert.equal(h.db.admit({type:"private",uid:11,mid:i,update:i}),"limited");
+  assert.equal(changes(),before);
+});
+test("public setup page burst stops before storage and locked page skips further DO visits",async t=>{
+  const h=rig();installed(h);let now=Date.now();t.mock.method(Date,"now",()=>now);
+  const get=()=>webhook(new Request(origin),h.env);
+  for(let i=0;i<20;i++) assert.equal((await get()).status,i<6?200:429);
+  assert.equal(h.stubCalls,6);
+  now+=10001;assert.equal((await get()).status,200);
+  assert.equal((await setupRequest(h.env)).status,200);
+  assert.equal((await get()).status,404);
+  assert.equal(h.stubCalls,8);
+});
+test("invalid Telegram responses stay ambiguous and do not request automatic replay",async t=>{
+  const h=rig();
+  let r;
+  t.mock.method(globalThis,"fetch",async()=>r);
+  for(r of [new Response("{"),new Response("x".repeat(524289)),
+      Response.json({ok:false,error_code:429,parameters:{retry_after:"Infinity"}},{status:429}),
+      Response.json({ok:false,error_code:429},{status:500})]){
+    assert.deepEqual(await telegram(h.env,"sendMessage",{}),{unknown:true});
+  }
+});
+
+test("local outbound throttle preserves the job, alarm and retry count",async()=>{
+  const h=rig();
+  h.db.tx(()=>{
+    for(let i=0;i<24;i++) assert.equal(h.db.take("out",24,1000),true);
+    h.db.push({type:"notice",chat:11,text:"test"});
+  });
+  await h.bot.drain();
+  assert.equal(h.calls.length,0);
+  assert.equal(h.db.next().tries,0);
+  assert.equal(await h.ctx.storage.getAlarm(),h.now()+1000);
+  await h.request(h.pm(12,1));
+  assert.equal(await h.ctx.storage.getAlarm(),h.now()+1000);
+  h.advance(1000);await h.pump();
+  assert.equal(h.count("sendMessage"),2);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("damaged user records cannot block cleanup or redirect another user's message",async()=>{
+  const h=rig();h.seed(11,81);h.seed(12,82);
+  h.raw.exec("UPDATE users SET data='{' WHERE uid=11");
+  await h.send(h.pm(11,1));await h.send(h.pm(12,1));
+  assert.deepEqual(h.failures(),["invalid"]);
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.calls.find(c=>c.method==="forwardMessage").message_thread_id,82);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("definitive topic failure clears pending references and allows a fresh message",async()=>{
+  const h=rig();h.seed(11,null);
+  h.override=method=>method==="createForumTopic"?{ok:false}:null;
+  await h.send(h.pm(11,1));
+  assert.deepEqual(h.db.user(11).pending,[]);
+  h.override=undefined;
+  await h.send(h.pm(11,2));
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[2]);
+});
+test("persistent storage maintenance failure backs off without spinning on the head",async()=>{
+  const h=rig(),collect=h.db.collect.bind(h.db);
+  h.db.collect=()=>{throw Error("unavailable");};
+  await h.request(h.pm(11,1));await Promise.all(h.ctx.pending);
+  for(const delay of [60000,120000]){
+    assert.equal(await h.ctx.storage.getAlarm(),h.now()+delay);
+    h.advance(delay);
+    if(delay===120000) h.db.collect=collect;
+    await h.ctx.storage.deleteAlarm();await h.bot.drain();
+  }
+  assert.equal(h.count("sendMessage"),1);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
 });
