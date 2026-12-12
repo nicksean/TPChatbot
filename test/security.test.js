@@ -1,0 +1,269 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { Engine,webhook } from "../src/bot.js";
+import { telegram } from "../src/edge.js";
+import { DAY } from "../src/store.js";
+
+function rig(legacy=false) {
+  const raw=new DatabaseSync(":memory:");
+  let time=1800000000000, alarm=null, seq=0, topic=100, fixture=0;
+  const sql={databaseSize:0,exec(s,...args) {
+    const stmt=raw.prepare(s);
+    const rows=stmt.all(...args);
+    return {toArray:()=>rows,rowsRead:rows.length,rowsWritten:/^(INSERT|UPDATE|DELETE)/i.test(s)?
+      raw.prepare("SELECT changes() AS n").get().n:0};
+  }};
+  const ctx={pending:[],waitUntil(p){this.pending.push(p);},storage:{
+    sql,async getAlarm(){return alarm;},async setAlarm(at){alarm=at;},
+    transactionSync(f) {
+      raw.exec("BEGIN");
+      try {const result=f();raw.exec("COMMIT");return result;}
+      catch(e){raw.exec("ROLLBACK");throw e;}
+    }
+  }};
+  const env={BOT_TOKEN:"555:"+"X".repeat(32),SUPERGROUP_ID:"-100123",ADMIN_IDS:"33,44",
+    WEBHOOK_SECRET:"X".repeat(42),LEGACY_MODE:legacy?"import":"fresh",FREE_PLAN_CONFIRMED:"yes"};
+  const calls=[],roles=new Set([33,44]);
+  const state={calls,roles,env,raw,ctx,advance:ms=>time+=ms,now:()=>time,stubCalls:0};
+  const api=async(env,method,body)=>{
+    calls.push({method,...body});
+    const special=state.override?.(method,body);
+    if(special) return special;
+    if(method==="getChatMember") return {ok:true,result:{user:{id:body.user_id},
+      status:roles.has(body.user_id)?"administrator":"member"}};
+    if(method==="createForumTopic") return {ok:true,result:{message_thread_id:++topic}};
+    const one=()=>({message_id:++fixture,chat:{id:body.chat_id},message_thread_id:body.message_thread_id});
+    return {ok:true,result:body.message_ids?body.message_ids.map(one):one()};
+  };
+  state.restart=()=>{state.bot=new Engine(ctx,env,state.now,api);state.db=state.bot.db;};
+  state.restart();
+  env.BOT={idFromName:n=>n,get:()=>({fetch:async(_,init)=>{
+    state.stubCalls++;
+    return state.bot.accept(JSON.parse(init.body));
+  }})};
+  state.request=async(data,opts={})=>{
+    const auth=opts.auth??env.WEBHOOK_SECRET;
+    const res=await webhook(new Request("https://test.invalid"+(opts.path||"/webhook"),{
+      method:opts.method||"POST",headers:{"content-type":opts.content||"application/json",
+        "X-Telegram-Bot-Api-Secret-Token":auth||""},body:opts.method==="GET"?undefined:
+        typeof data==="string"?data:JSON.stringify(data)}),env);
+    return res.status;
+  };
+  state.pump=async()=>{
+    await Promise.all(ctx.pending.splice(0));
+    for(let i=0;i<10&&state.db.next()?.due<=time;i++) await state.bot.drain();
+  };
+  state.send=async data=>{const code=await state.request(data);await state.pump();return code;};
+  state.pm=(uid,mid,group="",text="private-sample")=>({update_id:++seq,message:{
+    from:{id:uid},message_id:mid,chat:{type:"private",id:uid},text,media_group_id:group}});
+  state.admin=(thread,text,actor=33,group="")=>({update_id:++seq,message:{
+    from:{id:actor},message_id:seq,chat:{type:"supergroup",id:-100123},text,
+    message_thread_id:thread,media_group_id:group}});
+  state.answer=(uid,c,choice=c.correct)=>({update_id:++seq,callback_query:{id:String(seq),from:{id:uid},
+    data:"v:"+c.token+":"+choice,message:{from:{id:555},message_id:c.mid,chat:{type:"private",id:uid}}}});
+  state.seed=(uid,thread)=>state.db.tx(()=>state.db.save({uid,thread,verified:"trusted",
+    ban:false,closed:false,epoch:1,albums:{},pending:[]}));
+  state.count=name=>calls.filter(c=>c.method===name).length;
+  state.failures=()=>raw.prepare("SELECT phase FROM tasks WHERE due IS NULL").all().map(r=>r.phase);
+  return state;
+}
+
+test("entry: route, verb, auth, config, size, type, shape; no storage work",async()=>{
+  const h=rig(),x=h.pm(11,1);
+  for(const [v,opts,status] of [[x,{path:"/"},404],[x,{method:"GET"},405],[x,{auth:""},403],
+    [x,{auth:"Y".repeat(42)},403],[x,{content:"text/plain"},415],["{",{},400],
+    ["a".repeat(262145),{},413],[{}, {},400]]) assert.equal(await h.request(v,opts),status);
+  for(const key of ["WEBHOOK_SECRET","ADMIN_IDS","BOT_TOKEN","FREE_PLAN_CONFIRMED","LEGACY_MODE"]) {
+    const prev=h.env[key];delete h.env[key];assert.equal(await h.request(x),503);h.env[key]=prev;
+  }
+  assert.equal(h.stubCalls,0);
+});
+test("unrelated groups, protected content and unlisted actors do not touch DO",async()=>{
+  const h=rig(),x=h.admin(4,"body");x.message.chat.id=-100321;
+  const p=h.pm(1,1);p.message.has_protected_content=true;
+  for(const ev of [x,p,h.admin(100,"/trust",99),h.pm(1,2,"","/ban")]) assert.equal(await h.request(ev),200);
+  assert.equal(h.stubCalls,0);
+});
+test("no raw chat text, file or caption in storage; replay and message dedup",async()=>{
+  const h=rig(),x=h.pm(11,1);x.message.caption="secret-caption";x.message.photo=[{file_id:"secret-file"}];
+  await Promise.all(Array.from({length:10},()=>h.request(x)));await h.pump();
+  await h.send(h.pm(11,1));
+  assert.equal(h.count("sendMessage"),1);
+  assert.equal(h.db.user(11).pending.length,1);
+  for(const table of ["tasks","users","rates","seen"]) assert.doesNotMatch(
+    JSON.stringify(h.raw.prepare("SELECT * FROM "+table).all()),/secret-caption|private-sample|secret-file/);
+});
+test("single-use callback, exact identity, pending forward, no duplicate topic",async()=>{
+  const h=rig();await h.send(h.pm(11,1));
+  const c=h.db.user(11).challenge;
+  await h.send(h.answer(12,c));await h.send(h.answer(11,{...c,mid:12345}));
+  assert.equal(h.db.user(11).verified,0);
+  await Promise.all([h.request(h.answer(11,c)),h.request(h.answer(11,c))]);await h.pump();
+  assert.equal(h.count("createForumTopic"),1);assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.db.user(11).verified,h.now()+30*DAY);
+});
+test("absolute challenge expiry and bounded pending buffer",async()=>{
+  const h=rig();await h.send(h.pm(11,1));const c=h.db.user(11).challenge;
+  h.advance(290000);for(let i=2;i<=12;i++) await h.send(h.pm(11,i));
+  assert.equal(h.db.user(11).challenge.until,c.until);
+  assert.equal(h.db.user(11).pending.length,10);
+  h.advance(10001);await h.send(h.answer(11,c));assert.equal(h.db.user(11).verified,0);
+});
+test("three failed attempts trigger cooldown",async()=>{
+  const h=rig();await h.send(h.pm(11,1));const c=h.db.user(11).challenge;
+  for(let i=0;i<3;i++) await h.send(h.answer(11,c,(c.correct+1)%4));
+  await h.send(h.answer(11,c));assert.equal(h.db.user(11).verified,0);
+  assert.ok(h.db.user(11).cooldown>h.now());assert.equal(h.count("createForumTopic"),0);
+});
+test("two private sources, same album id, reversed arrival order",async()=>{
+  const h=rig();h.seed(11,81);h.seed(12,82);
+  for(const [uid,mid] of [[11,5],[12,8],[11,3],[12,7]]) await h.send(h.pm(uid,mid,"100"));
+  h.advance(2100);await h.pump();
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessages").map(c=>[c.from_chat_id,c.message_thread_id,c.message_ids]),
+    [[11,81,[3,5]],[12,82,[7,8]]]);
+});
+test("two admin threads, same album id, explicit recipients only",async()=>{
+  const h=rig();h.seed(11,81);h.seed(12,82);
+  for(const thread of [81,82,81,82]) await h.send(h.admin(thread,"photo",33,"100"));
+  h.advance(2200);await h.pump();
+  assert.deepEqual(h.calls.filter(c=>c.method==="copyMessages").map(c=>[c.chat_id,c.message_ids]),[[11,[1,3]],[12,[2,4]]]);
+});
+test("fresh role check: removed admin cannot flush or trust",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.admin(81,"/reset"));
+  await h.send(h.admin(81,"a",33,"9"));h.roles.delete(33);
+  await h.send(h.admin(81,"/trust"));h.advance(2200);await h.pump();
+  assert.equal(h.db.user(11).verified,0);assert.equal(h.count("copyMessage"),0);
+});
+test("ban invalidates queued album and old challenge",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.pm(11,1,"23"));
+  await h.send(h.admin(81,"/reset"));await h.send(h.pm(11,2));const c=h.db.user(11).challenge;
+  await h.send(h.admin(81,"/ban"));await h.send(h.answer(11,c));h.advance(3000);await h.pump();
+  assert.equal(h.count("forwardMessage"),0);assert.equal(h.db.user(11).ban,true);
+  await h.send(h.admin(81,"/unban"));assert.equal(h.db.user(11).verified,0);
+});
+test("close, open and stale control events",async()=>{
+  const h=rig();h.seed(11,81);const stale=h.admin(81,"/open");
+  await h.send(h.admin(81,"/close"));await h.send(stale);await h.send(h.pm(11,2));
+  assert.equal(h.count("forwardMessage"),0);
+  await h.send(h.admin(81,"/open"));await h.send(h.pm(11,3));
+  assert.equal(h.count("forwardMessage"),1);
+});
+test("429 honors retry_after and retries once after restart",async()=>{
+  const h=rig();h.seed(11,81);
+  h.override=m=>m==="forwardMessage" && h.count(m)===1?{retry:12}:null;
+  await h.send(h.pm(11,1));h.restart();h.advance(11999);await h.pump();
+  assert.equal(h.count("forwardMessage"),1);h.advance(1);await h.pump();
+  assert.equal(h.count("forwardMessage"),2);assert.equal(h.db.next(),undefined);
+});
+test("unknown delivery never falls back to copy or automatic replay",async()=>{
+  const h=rig();h.seed(11,81);h.override=m=>m==="forwardMessage"?{unknown:true}:null;
+  const x=h.pm(11,1);await h.send(x);h.restart();await h.send(x);
+  assert.deepEqual(h.failures(),["unknown"]);assert.equal(h.count("forwardMessage"),1);assert.equal(h.count("copyMessage"),0);
+});
+test("recover interrupted outbound write as unknown",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.tx(()=>h.db.push({type:"send",uid:11,actor:0,thread:81,epoch:1,ids:[1]}));
+  h.raw.exec("UPDATE tasks SET phase='sending'");h.restart();await h.pump();
+  assert.equal(h.count("forwardMessage"),0);assert.deepEqual(h.failures(),["unknown"]);
+});
+test("partial album and wrong destination trigger incident handling",async()=>{
+  const h=rig();h.seed(11,81);h.override=m=>m==="forwardMessages"?{ok:true,result:[{message_id:1}]}:
+    m==="forwardMessage"?{ok:true,result:{message_id:9,message_thread_id:99,chat:{id:-100123}}}:null;
+  await h.send(h.pm(11,1,"9"));await h.send(h.pm(11,2,"9"));h.advance(2200);await h.pump();
+  await h.send(h.pm(11,3));assert.deepEqual(h.failures(),["partial","misrouted"]);
+  assert.equal(h.count("deleteMessage"),1);assert.equal(h.db.user(11).thread,null);
+});
+test("bounded retries with no false delivery notice",async()=>{
+  const h=rig();h.seed(11,81);h.override=m=>m==="forwardMessage"?{retry:2}:null;
+  await h.send(h.pm(11,1));for(let i=0;i<5;i++){h.advance(2100);await h.pump();}
+  assert.equal(h.count("forwardMessage"),4);assert.deepEqual(h.failures(),["exhausted"]);
+  assert.ok(!h.calls.some(c=>c.text?.includes("已送达")));
+});
+test("global and per user token buckets refill by time",()=>{
+  const h=rig();for(let i=0;i<45;i++) assert.equal(h.db.admit({type:"private",uid:11,mid:i,update:i}),"queued");
+  assert.equal(h.db.admit({type:"private",uid:11,mid:49,update:49}),"limited");
+  h.advance(1400);assert.equal(h.db.admit({type:"private",uid:11,mid:50,update:50}),"queued");
+  h.db.tx(()=>{for(let i=0;i<8;i++) assert.ok(h.db.take("callback",8,60000));assert.equal(h.db.take("callback",8,60000),false);});
+});
+test("admission, row and storage budgets fail closed; UTC day resets",async()=>{
+  const h=rig();h.db.tx(m=>m.received=2000);assert.equal(await h.request(h.pm(11,1)),503);
+  h.advance(DAY);assert.equal(await h.send(h.pm(11,2)),200);
+  h.db.tx(m=>m.write=60000);assert.equal(await h.request(h.pm(11,3)),503);
+  h.advance(DAY);h.ctx.storage.sql.databaseSize=300*1024*1024;assert.equal(await h.request(h.pm(11,4)),503);
+});
+test("frozen legacy namespace import preserves ban and mapping, never reimports after unban",async()=>{
+  const h=rig(true);
+  const data={"user:11":JSON.stringify({thread_id:81}),"thread:81":"11","banned:11":"1"};
+  h.env.TOPIC_MAP={get:async key=>data[key]??null};
+  await h.send(h.pm(11,1));assert.equal(h.db.user(11).ban,true);assert.equal(h.calls.length,0);
+  await h.send(h.admin(81,"/unban"));await h.send(h.pm(11,2));assert.equal(h.db.user(11).ban,false);
+  assert.equal(h.db.lookup(81),11);
+});
+test("conflicting legacy mapping blocks sending and creation",async()=>{
+  const h=rig(true);
+  h.env.TOPIC_MAP={get:async k=>({"user:11":'{"thread_id":81}',"thread:81":"12"}[k]??null)};
+  await h.send(h.pm(11,1));assert.equal(h.db.user(11),undefined);assert.equal(h.calls.length,0);
+});
+test("cleanup visits one indexed entry, never clears unrelated records",async()=>{
+  const h=rig();h.seed(11,81);h.seed(12,82);h.override=m=>m==="sendChatAction"?{missing:true}:null;
+  await h.send(h.admin(0,"/cleanup"));assert.equal(h.count("sendChatAction"),1);
+  assert.equal(h.db.user(11).thread,null);assert.equal(h.db.user(12).thread,82);
+});
+test("bot scope change fails closed",async()=>{
+  const h=rig();h.env.SUPERGROUP_ID="-100567";h.restart();
+  assert.equal(await h.request(h.pm(11,1)),503);assert.equal(h.calls.length,0);
+});
+test("ambiguous topic creation locks delivery, admin can reset without replay",async()=>{
+  const h=rig();h.override=m=>m==="createForumTopic"?{unknown:true}:null;
+  await h.send(h.pm(11,1));await h.send(h.answer(11,h.db.user(11).challenge));
+  const id=h.raw.prepare("SELECT id FROM tasks WHERE phase='unknown'").get().id;
+  await h.send(h.pm(11,2));assert.equal(h.count("createForumTopic"),1);
+  await h.send(h.admin(0,"/recover "+id,99));assert.ok(h.db.user(11).creating);
+  await h.send(h.admin(0,"/recover "+id));assert.equal(h.db.user(11).creating,undefined);
+  assert.equal(h.db.user(11).verified,0);assert.equal(h.count("forwardMessage"),0);
+  assert.equal(h.db.user(11).pending.length,0);
+});
+test("once banned, a delayed Telegram retry cannot deliver",async()=>{
+  const h=rig();h.seed(11,81);h.override=m=>m==="forwardMessage"?{retry:12}:null;
+  await h.send(h.pm(11,1));await h.send(h.admin(81,"/ban"));h.advance(13000);await h.pump();
+  assert.equal(h.count("forwardMessage"),1);assert.deepEqual(h.failures(),["cancelled"]);
+});
+test("failed state transaction rolls back consumed task and authorization together",async()=>{
+  const h=rig();await h.send(h.pm(11,1));const c=h.db.user(11).challenge;
+  const previous=h.db.save;h.db.save=()=>{throw new Error("storage failure");};
+  await h.request(h.answer(11,c));await Promise.all(h.ctx.pending);
+  assert.equal(h.db.user(11).verified,0);assert.equal(h.count("forwardMessage"),0);
+  h.db.save=previous;await h.pump();
+  assert.equal(h.count("forwardMessage"),1);
+});
+test("GC respects dedup horizon; shared API and read budgets pause new work",async()=>{
+  const h=rig();h.seed(11,81);
+  await h.send(h.pm(11,1));h.advance(DAY);h.db.collect();
+  assert.equal(h.raw.prepare("SELECT COUNT(*) n FROM seen").get().n,1);
+  h.advance(DAY+1);h.db.collect();
+  assert.equal(h.raw.prepare("SELECT COUNT(*) n FROM seen").get().n,0);
+  h.db.tx(m=>m.read=2800000);assert.equal(await h.request(h.pm(11,2)),503);
+  h.advance(DAY);h.db.tx(m=>m.api=8000);
+  assert.equal(await h.request(h.pm(11,3)),503);
+});
+test("a full queue rejects new work and an excessive fan-out does not jam the head",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.tx(()=>{
+    h.db.push({type:"admin",uid:33,thread:81,cmd:"/close",mid:99});
+    for(let i=0;i<319;i++) h.db.push({type:"notice",chat:11,text:"test"},10000);
+  });
+  assert.equal(await h.request(h.pm(11,1)),503);
+  await h.pump();
+  assert.deepEqual(h.failures(),["capacity"]);
+  assert.equal(h.db.user(11).closed,false);
+  assert.equal(h.db.next().due,h.now()+10000);
+});
+test("outbound origin pinned and redirect rejected",async t=>{
+  const h=rig();h.env.API_BASE="https://unused.invalid";
+  t.mock.method(globalThis,"fetch",async (url,opts)=>{
+    assert.equal(new URL(url).origin,"https://api.telegram.org");
+    assert.equal(opts.redirect,"manual");return new Response(null,{status:302});
+  });
+  assert.deepEqual(await telegram(h.env,"sendMessage",{}),{blocked:true});
+});

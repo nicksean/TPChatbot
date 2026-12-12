@@ -1,0 +1,54 @@
+// Optional smoke test. Uses the local Workers runtime with all outbound traffic mocked.
+const {Miniflare} = require("miniflare");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const {setTimeout:wait}=require("node:timers/promises");
+const calls=[];
+async function main() {
+  const secret="X".repeat(40);
+  const convert = require("miniflare").convertV4MiniflareOptions || (x=>x);
+  const mf=new Miniflare(convert({
+    modules:["worker.js",...require("node:fs").readdirSync("src").map(f=>"src/"+f)]
+      .map(f=>({type:"ESModule",path:path.resolve(f)})),compatibilityDate:"2025-10-01",
+    durableObjects:{BOT:{className:"BotState",useSQLite:true}},
+    bindings:{FREE_PLAN_CONFIRMED:"yes",ADMIN_IDS:"33",SUPERGROUP_ID:"-100123",WEBHOOK_SECRET:secret,
+      BOT_TOKEN:"555:"+"A".repeat(30),LEGACY_MODE:"fresh"},
+    outboundService:async req=>{
+      const url=new URL(req.url);
+      assert.equal(url.origin,"https://api.telegram.org");
+      const method=url.pathname.split("/").pop();
+      calls.push([method,await req.json()]);
+      const result=method==="forwardMessages"?[{message_id:81},{message_id:82}]:
+        method==="createForumTopic"?{message_thread_id:32}:
+        {message_id:77,message_thread_id:32,chat:{id:-100123}};
+      return Response.json({ok:true,result});
+    }
+  }));
+  try {
+    const send=(data,auth=secret)=>mf.dispatchFetch("https://test.invalid/webhook",{
+      method:"POST",headers:{"content-type":"application/json","x-telegram-bot-api-secret-token":auth},
+      body:JSON.stringify(data)
+    });
+    const a={id:9},chat={id:9,type:"private"};
+    const msg={update_id:1,message:{message_id:3,from:a,chat,text:"sample"}};
+    assert.equal((await send(msg,"")).status,403);
+    assert.equal((await send(msg)).status,200);
+    assert.equal((await send(msg)).status,200);
+    for(let i=0;i<100&&!calls.length;i++) await wait(50);
+    assert.equal(calls.length,1);
+    const buttons=calls[0][1].reply_markup.inline_keyboard.flat();
+    const q=(await import("../src/questions.js")).questions.find(q=>calls[0][1].text.includes(q.question));
+    const data=buttons.find(b=>b.text===q.correct_answer).callback_data;
+    assert.equal((await send({update_id:2,callback_query:{id:"9",data,from:a,
+      message:{message_id:77,from:{id:555},chat}}})).status,200);
+    for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessage");i++) await wait(50);
+    assert.equal(calls.filter(c=>c[0]==="forwardMessage").length,1);
+    for (const mid of [4,5]) {
+      assert.equal((await send({update_id:mid,message:{message_id:mid,from:a,chat,photo:[{}],media_group_id:"9"}})).status,200);
+    }
+    for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessages");i++) await wait(50);
+    assert.deepEqual(calls.find(c=>c[0]==="forwardMessages")?.[1].message_ids,[4,5]);
+    console.log("PASS workerd + SQLite DO: webhook, duplicate, quiz, callback, topic, pending forward, album alarm");
+  } finally { await mf.dispose(); }
+}
+main().catch(e=>{console.error(e);process.exitCode=1});
