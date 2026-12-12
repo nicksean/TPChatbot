@@ -25,7 +25,7 @@
 </section>
 <section><h2>02　配置运行时 Secrets</h2>
 <p>此安装包已按 Workers Free 配置。请选择免费账户，保留默认设置，只需填写 <code>BOT_TOKEN</code>、<code>SUPERGROUP_ID</code>、<code>ADMIN_IDS</code> 和 <code>WEBHOOK_SECRET</code>。请勿填写到 Build variables。</p>
-<button id="generate">本地生成 Webhook 密钥</button>
+<button id="generate">本地生成 32 位随机十六进制密钥</button>
 <div id="out" hidden><label for="secret">请保存到密码管理器，同时用于 Worker 和 Telegram 注册</label><input id="secret" autocomplete="off" readonly></div>
 </section>
 <section><h2>03　注册并试发消息</h2><p>在解压目录打开 PowerShell 7，运行下方命令。核对目标域名后按提示输入密钥。注册完成后私聊机器人，完成答题，确认管理群话题可以双向收发。</p>
@@ -45,7 +45,7 @@ el("repo").oninput=()=>{
  el("badge").value="[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)]("+url+")";
 };
 el("generate").onclick=()=>{
- el("secret").value=Array.from(crypto.getRandomValues(new Uint8Array(32)),v=>v.toString(16).padStart(2,"0")).join("");
+ el("secret").value=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
  el("out").hidden=false;
  el("generate").disabled=true;
 };

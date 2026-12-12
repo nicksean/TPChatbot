@@ -56,7 +56,7 @@
 1. 确认 Cloudflare 账户使用 **Workers Free**。如提示付费或升级，请停止。此项目使用一个名为 `BOT` 的 SQLite 型 DO 绑定，所有会话共用一个实例，D1 用量为零。
 2. 在 [@BotFather](https://t.me/BotFather) 创建新机器人，保存 Token。保留 Group Privacy，创建私密超级群并开启话题，将机器人设为管理员，授予管理话题所需的权限。仅邀请有权阅读私聊的工作人员。
 3. 在 Telegram 桌面版复制私密超级群内的消息链接。对于 `https://t.me/c/1234567890/…`，群 ID 是 `-1001234567890`。从可信的 Telegram 账号资料或本地数据导出中核实管理员个人数字 ID。群 ID 和个人 ID 不能混用。
-4. 使用安装助手生成 64 位随机十六进制密钥，保存到密码管理器。该值将在第 3、4 步各使用一次。
+4. 使用安装助手在本地生成 32 位随机十六进制密钥（16 字节，128 比特），保存到密码管理器。第 3、4 步须使用同一把密钥。
 
 ## 2　把源码连接到 Cloudflare
 
@@ -93,7 +93,7 @@
 | 名称 | 值 |
 | --- | --- |
 | `BOT_TOKEN` | BotFather 签发的完整 Token，不加 bot 前缀 |
-| `WEBHOOK_SECRET` | 第 1 步生成的随机密钥，支持 32–256 位英文字母、数字、下划线和连字符 |
+| `WEBHOOK_SECRET` | 第 1 步生成的 32 位随机十六进制密钥，字符范围为 `0–9` 和 `a–f` |
 | `SUPERGROUP_ID` | 管理群数字 ID，格式为 `-100…` |
 | `ADMIN_IDS` | 管理员个人数字 ID。多人用英文逗号隔开，不留空格。每人还须为当前群管理员或群主 |
 
@@ -133,4 +133,4 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 ## 许可与来源
 
-TPChatbot 基于 [Telegram Private Chatbot](https://github.com/jikssha/telegram_private_chatbot) 开发，保留原作者的 [MIT 许可及版权声明](./LICENSE)。
+TPChatbot 基于 [Telegram Private Chatbot](https://github.com/sgipro/telegram_private_chatbot) 开发，保留原作者的 [MIT 许可及版权声明](./LICENSE)。
