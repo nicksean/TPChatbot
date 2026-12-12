@@ -1,3 +1,5 @@
+import { setup } from "./setup.js";
+
 const MAX_BODY = 256 * 1024;
 const id = n => Number.isSafeInteger(n) && n > 0;
 const commands = new Set(["/open","/close","/ban","/unban","/reset","/trust","/info","/cleanup"]);
@@ -63,7 +65,11 @@ function normalize(u, env) {
 }
 
 export async function webhook(request, env) {
-  if (new URL(request.url).pathname !== "/webhook") return reject(404);
+  const url = new URL(request.url);
+  if (url.pathname === "/setup" || (url.pathname === "/" && request.method === "GET")) {
+    return setup(request, url, env, configured(env), telegram);
+  }
+  if (url.pathname !== "/webhook") return reject(404);
   if (request.method !== "POST") return reject(405);
   if (!configured(env)) return reject(503);
   if (!matches(request.headers.get("x-telegram-bot-api-secret-token"),env.WEBHOOK_SECRET)) return reject(403);
