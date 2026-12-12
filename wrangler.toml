@@ -1,0 +1,18 @@
+name = "tpchatbot"
+main = "worker.js"
+compatibility_date = "2025-10-01"
+preview_urls = false
+
+[vars]
+# For the confirmed Workers Free account only. Does not change account billing.
+FREE_PLAN_CONFIRMED = "yes"
+# Required runtime secrets are listed in .env.example. Missing values disable intake.
+LEGACY_MODE = "fresh"
+
+[[durable_objects.bindings]]
+name = "BOT"
+class_name = "BotState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BotState"]

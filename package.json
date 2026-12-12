@@ -1,0 +1,34 @@
+{
+  "name": "tpchatbot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/security.test.js",
+    "test:runtime": "node test/runtime.cjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "BOT": {
+        "description": "自动创建 SQLite 型 Durable Object。全新安装无需 D1 或 KV。"
+      },
+      "BOT_TOKEN": {
+        "description": "从 [BotFather](https://t.me/BotFather) 获取。仅填入此 Secret。"
+      },
+      "WEBHOOK_SECRET": {
+        "description": "使用密码管理器生成 64 位随机十六进制串，保存一份供 Telegram 注册时使用。"
+      },
+      "ADMIN_IDS": {
+        "description": "允许操作的 Telegram 用户数字 ID。多个 ID 用英文逗号分隔，不加空格。"
+      },
+      "SUPERGROUP_ID": {
+        "description": "开启话题的管理超级群 ID，以 -100 开头。"
+      },
+      "FREE_PLAN_CONFIRMED": {
+        "description": "此安装包专供 Workers Free 账户。保留预设值 yes，无需添加同名 Secret。"
+      },
+      "LEGACY_MODE": {
+        "description": "全新安装保留 fresh。"
+      }
+    }
+  }
+}

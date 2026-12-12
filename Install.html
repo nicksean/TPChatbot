@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TPChatbot · GitHub 一键连接部署</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f4f7;color:#152e3b;font:16px/1.65 system-ui,'Microsoft YaHei',sans-serif}main{margin:4vh auto;max-width:790px;padding:22px}h1{font-size:clamp(24px,5vw,34px);letter-spacing:-1px;margin:6px 0 12px}h2{font-size:19px;margin:0 0 10px}small,b{color:#06675e}small{font-weight:700;letter-spacing:.08em}section{padding:24px;margin:20px 0;background:#fff;border:1px solid #d7e2e9;border-radius:15px}p{margin:8px 0 14px;color:#3d5564}a{color:#046d68}button,.go{background:#05695f;color:white;font-weight:600;text-decoration:none;padding:11px 16px;border-radius:8px;border:0;display:inline-block;cursor:pointer;font-size:15px}input,textarea{width:100%;color:#183544;padding:12px;border:1px solid #98aebc;border-radius:8px;font:14px/1.5 Consolas,monospace;margin:6px 0 14px;background:#f9fbfc}textarea{resize:vertical}label{display:block;font-size:14px;font-weight:600}code{font-size:14px;overflow-wrap:anywhere}#error{color:#903826}footer{font-size:14px} [hidden]{display:none!important}
+</style>
+<main><small>TELEGRAM · CLOUDFLARE WORKERS FREE</small>
+<h1>TPChatbot · GitHub 一键连接部署</h1>
+<a class="go" href="https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot" target="_blank" rel="noreferrer">直接部署 sgipro/TPChatbot ↗</a>
+<p>直接部署可跳至第 02 步。若使用自有仓库，请先上传解压后的文件。确认根目录有 <code>worker.js</code>、<code>src/</code>、<code>wrangler.toml</code> 和 <code>.env.example</code>。本页不接收 Bot Token，也不自动联网。</p>
+<section><h2>01　连接你的仓库</h2>
+<p><b>私有仓库或自己使用</b>　打开 Cloudflare，选择 Workers &amp; Pages → Create application → GitHub，连接刚上传的仓库。项目名称保留 <code>tpchatbot</code>。</p>
+<a class="go" href="https://dash.cloudflare.com/" target="_blank" rel="noreferrer">打开 Cloudflare 控制台 ↗</a>
+<hr style="border:0;border-top:1px solid #dae5eb;margin:22px 0">
+<p><b>公开仓库分发</b>　填写包含本版代码的公开仓库地址，生成 Cloudflare 模板入口。模板会在部署者账号中创建副本。请先核对默认分支，本页不会验证远端代码。</p>
+<label for="repo">GitHub 仓库地址</label>
+<input id="repo" autocomplete="off" spellcheck="false" placeholder="https://github.com/用户名/仓库名">
+<div id="error" role="status"></div>
+<div id="result" hidden>
+<a class="go" id="link" target="_blank" rel="noreferrer">使用此仓库部署到 Cloudflare ↗</a>
+<p>将下方 Markdown 放到 GitHub README 标题下，即可显示一键部署按钮。</p>
+<textarea readonly id="badge" rows="3" aria-label="部署按钮 Markdown"></textarea></div>
+</section>
+<section><h2>02　配置运行时 Secrets</h2>
+<p>此安装包已按 Workers Free 配置。请选择免费账户，保留默认设置，只需填写 <code>BOT_TOKEN</code>、<code>SUPERGROUP_ID</code>、<code>ADMIN_IDS</code> 和 <code>WEBHOOK_SECRET</code>。请勿填写到 Build variables。</p>
+<button id="generate">本地生成 Webhook 密钥</button>
+<div id="out" hidden><label for="secret">请保存到密码管理器，同时用于 Worker 和 Telegram 注册</label><input id="secret" autocomplete="off" readonly></div>
+</section>
+<section><h2>03　注册并试发消息</h2><p>在解压目录打开 PowerShell 7，运行下方命令。核对目标域名后按提示输入密钥。注册完成后私聊机器人，完成答题，确认管理群话题可以双向收发。</p>
+<code>pwsh -NoProfile -File ./tools/Register-Webhook.ps1</code></section>
+<footer>此页不保存输入。关闭前请妥善保管生成的密钥。</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+el("repo").oninput=()=>{
+ const s=el("repo").value.trim().replace(/\/$/,"").replace(/\.git$/i,"");
+ const valid=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(s)&&!s.endsWith("/..")&&!s.endsWith("/.");
+ el("result").hidden=!valid;
+ el("error").textContent=s&&!valid?"请填写 GitHub 仓库根地址，无分支路径、参数或凭据。":"";
+ if(!valid)return;
+ const url="https://deploy.workers.cloudflare.com/?url="+s;
+ el("link").href=url;
+ el("badge").value="[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)]("+url+")";
+};
+el("generate").onclick=()=>{
+ el("secret").value=Array.from(crypto.getRandomValues(new Uint8Array(32)),v=>v.toString(16).padStart(2,"0")).join("");
+ el("out").hidden=false;
+ el("generate").disabled=true;
+};
+</script></html>
