@@ -1,12 +1,12 @@
 # TPChatbot · Telegram 双向私聊机器人
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot)
+**[在 Cloudflare 导入 GitHub 仓库](https://dash.cloudflare.com/?to=/:account/workers-and-pages)**　·　[部署步骤](#部署-worker)　·　[没有仓库时先 Fork](https://github.com/sgipro/TPChatbot/fork)
 
 **TPChatbot 是一款适合个人收件、客服咨询和反馈收集的 Telegram 双向私聊机器人。** 用户私聊机器人，管理员在私密管理群中按话题回复。每位用户对应一个独立话题，管理员无需公开个人联系方式。
 
 支持文字、图片、语音、文件与相册。机器人在 Cloudflare Workers 上完成答题验证、权限检查和消息转发，无需接入第三方大模型。全新安装使用 **Workers Free 和一个 SQLite 型 Durable Object（DO）**，无需 D1、KV 或自建服务器。
 
-[普通用户使用说明](./USER_GUIDE.md) · [开始安装](#github-一键连接部署) · [机器人最小权限](#机器人最小权限) · [安装验收](#安装验收) · [密钥轮换与泄露应急](./SECURITY.md) · [常见问题](#常见问题) · [管理员指令](#管理员指令) · [完全停服与网页恢复](#完全停服与网页恢复) · [更换机器人](#更换机器人) · [用量与隐私](#用量与隐私)
+[普通用户使用说明](./USER_GUIDE.md) · [开始安装](#github-连接部署) · [机器人最小权限](#机器人最小权限) · [安装验收](#安装验收) · [密钥轮换与泄露应急](./SECURITY.md) · [常见问题](#常见问题) · [管理员指令](#管理员指令) · [完全停服与网页恢复](#完全停服与网页恢复) · [更换机器人](#更换机器人) · [用量与隐私](#用量与隐私)
 
 ## 如何联系管理员
 
@@ -20,6 +20,8 @@
 
 | 提交 | 使用上的变化 |
 | --- | --- |
+| [管理员诊断](#管理员诊断与错误码) | 网页注册前核对群和权限。管理员私聊发送 `/help` 启用菜单，发送 `/diagnose 6` 查询任务 6。 |
+| [防刷与清理](#防刷与定时清理) | 普通私聊每 2 秒 1 条，持续超速自动静默。每日定时清理一批过期记录。 |
 | [机器人更换](#更换机器人) | 支持在原 Worker 和单个 DO 上切换机器人，继承封禁、隔离旧话题，需私聊确认及一次性网页授权。 |
 | [6ff3fd8](https://github.com/sgipro/TPChatbot/commit/6ff3fd854cafd60dbbe6ef2b422792482dec674f) | 管理员可在 General 发送 `/usage` 查询用量。Worker 缓存个人限流等待时间，常规消息减少中间任务和重复写入。 |
 | [644e08e](https://github.com/sgipro/TPChatbot/commit/644e08ec666360fdc30fdfb6869f7adf264b9f62) | 队列清空后取消闹钟，异常任务分开处理。遇到限流按指定时间重试，结果不明的发送不会自动重放。 |
@@ -42,9 +44,9 @@
 
 > **话题用于整理会话。** 能查看管理群话题的成员也能看到其中的私聊内容，请只邀请有权处理消息的人员。
 
-## GitHub 一键连接部署
+## GitHub 连接部署
 
-以下步骤用于**全新安装**。准备好 Telegram、GitHub 和 Cloudflare 账号。先确认目标账户使用 **Workers Free**。若提示升级付费套餐，请暂停并检查账户及资源类型。
+以下步骤用于**全新安装**。准备好 Telegram、GitHub 和 Cloudflare 账号。推荐 **Workers Free**。当前部署不需要升级套餐。已付费账户请先阅读[用量设置](#套餐与运行时变量)。
 
 | 阶段 | 在哪里操作 | 完成标志 |
 | --- | --- | --- |
@@ -95,7 +97,7 @@
 ### 在项目外准备密钥
 
 1. 使用可信的独立密码管理器，设置字符集为 `0–9` 和 `a–f`，长度为 **32 个字符**。分别随机生成并保存 `WEBHOOK_SECRET` 和 `SETUP_SECRET`。两次独立生成，禁止复用、截取或相互推算。
-2. 对照下表备齐 5 个运行时 Secret。其中 `SETUP_SECRET` 仅在安装时临时配置，验收后删除。项目不提供密钥生成工具，直接从下方 GitHub 入口部署即可。
+2. 对照下表备齐 5 个运行时 Secret。其中 `SETUP_SECRET` 仅在安装时临时配置，验收后删除。项目不提供密钥生成工具，按下文从 Cloudflare 导入 GitHub 仓库即可。
 
 > **严禁将真实密钥、Bot Token 或恢复凭据保存到 GitHub 仓库（包括私有仓库）或部署日志。** `.env.example` 保持空值，构建变量、部署命令和 `wrangler.toml` 中均不得填写凭据。发生误传请立即按[管理员应急步骤](./SECURITY.md#凭据泄露应急处置)处理。
 
@@ -111,20 +113,11 @@
 
 ### 部署 Worker
 
-**路径 A · 从公开模板一键部署（推荐）**
+**首次部署和重建 Worker 使用同一个入口。** 旧模板按钮会复制仓库，因此可能报 `A repository with that name already exists`。下面的入口打开 Cloudflare 控制台，直接连接已有仓库，不会另建同名副本。
 
-1. 点击 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/sgipro/TPChatbot)，确认来源仓库是 `sgipro/TPChatbot`。登录 Cloudflare，选择目标免费账户。
-2. 在部署表单选择 GitHub。首次连接时完成 GitHub 授权，选定用于保存副本的个人账号或组织。填写可用的仓库名，自己使用时建议选私有。**这个仓库是你的独立副本**，上游仓库后续提交不会自动同步到副本。
-3. Worker 名称建议保留 `tpchatbot`。核对存储资源为 `BOT`，非敏感变量 `FREE_PLAN_CONFIRMED=yes`、`LEGACY_MODE=fresh` 保持默认。若首次使用时提示创建 `workers.dev` 子域名，按页面提示完成。
-4. 在表单的 Worker Secrets 区域按上表逐项粘贴。只填写值，不带变量名、等号或引号。若没有显示全部字段，可先完成部署，再按下方「补齐并核对运行时配置」添加。
-5. 点击部署，等待构建结束。在 **Workers & Pages** 打开新创建的 Worker，确认生产版本已启用。**跳过路径 B**，继续核对运行时配置。
-
-<details>
-<summary>路径 B · 已有自己的 GitHub 仓库，直接连接生产分支</summary>
-
-1. 准备包含本项目完整源码的仓库。若从 ZIP 创建仓库，上传解压目录里的文件，保留目录结构。根目录应直接看到 `worker.js`、`src/`、`wrangler.toml`、`package.json` 和空值模板 `.env.example`。不要上传整个 ZIP、额外外层目录或本地密钥文件。
-2. 打开 [Cloudflare 控制台](https://dash.cloudflare.com/) → **Workers & Pages → Create application → GitHub**。按提示授权目标仓库并选中它。若列表中找不到，核对 GitHub 账号及 Cloudflare GitHub App 的仓库访问范围。
-3. 按下表核对构建配置，点击 **Save and Deploy**。后续推送到所连接的生产分支会触发部署，建议限制有权向该分支写入的人员。
+1. **已有 Fork** 时直接使用，更新版本可在 GitHub 选择 **Sync fork → Update branch**。没有仓库时，先 [Fork 本项目](https://github.com/sgipro/TPChatbot/fork)。已有 Worker 且已连接该仓库时，推送生产分支即可更新，勿删除 Worker、DO 或仓库。删除 Worker 后，即使同名重建也不能保证找回原数据。
+2. 打开 [Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages) → **Create application → GitHub / Import a repository**。授权后选中自己的仓库。若列表中找不到，核对 GitHub 账号及 Cloudflare GitHub App 的仓库访问范围。
+3. 按下表核对配置，点击 **Save and Deploy**。完成后手动添加运行时变量。配置完成前，Webhook 不接收业务。限制生产分支的写入权限，避免意外发布。
 
 | 设置 | 本项目使用的值 |
 | --- | --- |
@@ -136,9 +129,7 @@
 | 非生产分支 | 建议关闭自动预览部署 |
 | Build variables and secrets | 留空，机器人配置放在运行时 |
 
-</details>
-
-**补齐并核对运行时配置**
+**手动填写生产环境变量**
 
 1. 在 [Cloudflare 控制台](https://dash.cloudflare.com/) 进入 **Workers & Pages → 你的 Worker → Settings → Variables and Secrets**。确认当前查看的是生产环境。
 2. 对每个缺少的字段点击 **Add**，类型选择 **Secret**，按表填写 **Variable name** 和 **Value**。可用 **Add variable** 继续添加，最后点击 **Deploy**。已填过的 Secret 只需核对名称，值被隐藏属于正常现象。
@@ -146,13 +137,27 @@
 4. 检查两个普通变量仍是 `FREE_PLAN_CONFIRMED=yes` 和 `LEGACY_MODE=fresh`，不要添加同名 Secret。前者仅为配置开关，不能检测或更改账户套餐。
 5. 在 **Deployments** 确认最新生产部署成功。在 Worker 概览找到 **Visit**，下一步从这里打开正式地址。
 
-参考 [Cloudflare 部署按钮](https://developers.cloudflare.com/workers/platform/deploy-buttons/)、[GitHub 连接部署](https://developers.cloudflare.com/workers/ci-cd/builds/)和 [运行时 Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)。
+参考 [GitHub 连接部署](https://developers.cloudflare.com/workers/ci-cd/builds/)和 [运行时 Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)。
+
+### 套餐与运行时变量
+
+下表为普通 **Text** 变量。前两项由 `wrangler.toml` 提供，其余按需手动添加。项目配置了 [keep_vars](https://developers.cloudflare.com/workers/wrangler/configuration/)，后续 Git 部署保留控制台额外设置的变量。避免在仓库和控制台重复定义同一项。
+
+| 名称 | 默认值 | 作用和允许值 |
+| --- | --- | --- |
+| `FREE_PLAN_CONFIRMED` | `yes` | 确认使用本项目的保守用量限制。仅接受小写 `yes`。缺失或其他值会停止正常处理。它无法读取或更改 Cloudflare 套餐。 |
+| `LEGACY_MODE` | `fresh` | 新装和换机均用 `fresh`，只使用单个 SQLite DO。`import` 仅供已有只读 `TOPIC_MAP` KV 的旧版导入，缺少该绑定时不可用。已有数据后不要切换此项。 |
+| `DAILY_UPDATE_LIMIT` | `2000` | 每个 UTC 日普通更新上限，整数 1 至 2000。 |
+| `DAILY_API_LIMIT` | `8000` | 每个 UTC 日 Telegram API 调用预算，整数 1 至 8000。安装本身需预留 6 次，限额过低会阻止安装、管理操作和投递。 |
+| `WEBHOOK_ORIGIN` | 不设置 | 不设置时可用正式 `workers.dev` 域名。使用自定义域名时填写完整 HTTPS 来源，例如 `https://bot.example.com`。 |
+
+**付费账户**也保留 `FREE_PLAN_CONFIRMED=yes`，不要填写 `paid` 或 `no`。例如需要每日 1000 条更新、4000 次 API 调用，在生产环境分别添加 `DAILY_UPDATE_LIMIT=1000` 和 `DAILY_API_LIMIT=4000`，部署后用 `/usage` 查看。省略则用默认值。超出范围或非整数会阻止服务启动。调整额度不会清零当日用量。本版不开放超出上述上限的配置，应用限制无法保证付费账户零账单。
 
 ### 一键注册 Webhook
 
 1. 点击 **Visit** 打开自己的生产地址，例如 `https://tpchatbot.example.workers.dev/`。同一域名的 `/setup` 也可使用。请勿使用预览地址、带查询参数的链接或他人部署的页面。
 2. 核对页面的接收地址是自己的生产域名加 `/webhook`。**注册会替换该机器人的原有回调地址，并保留待处理更新。** 仅打开网页不会注册。
-3. 在页面打开后 **60 秒内**粘贴 `SETUP_SECRET`，点击 **一键注册 Webhook**。浏览器在本地生成签名。等待页面显示「注册成功，安装入口已关闭」。
+3. 在页面打开后 **60 秒内**粘贴 `SETUP_SECRET`，点击 **一键注册 Webhook**。浏览器在本地生成签名。系统依次检查机器人身份、目标超级群及话题开关、机器人管理话题权限、白名单中每一个人的管理员资格。全部通过后才写入 Webhook。等待页面显示「注册成功，安装入口已关闭」。
 4. 此时 Telegram 已返回相同的回调地址。重新访问首页和 `/setup` 应返回 **404**。请继续测试真实消息，不要仅根据 404 判断成功。`/webhook` 只接收 Telegram 的 POST 请求，用浏览器直接打开会返回 405。
 
 <details>
@@ -161,30 +166,36 @@
 - 使用已绑定的自定义域名时，先设置 `WEBHOOK_ORIGIN` 为完整 HTTPS 来源，例如 `https://bot.example.com`，不含路径、端口或末尾斜杠。部署后仅从该域名注册。
 - 可额外设置 `DISABLE_WEBHOOK_SETUP=yes` 禁用安装和部署者恢复入口。此开关不会删除密钥，仍需完成下方清理步骤。
 - `VERIFIED_DAYS` 可设为 7 至 30 的整数，默认 30。它控制下一次答题通过后的免验证天数。
-- Git 自动部署时，将上述非敏感变量写入 `wrangler.toml` 的 `[vars]`。运行时凭据只配置在 Cloudflare Secrets。
+- 在控制台将上述可选设置添加为生产环境 Text 变量。运行时凭据只配置在 Cloudflare Secrets。
 
 </details>
 
 <details>
 <summary>备用方式 · 仅在不使用网页时运行本地脚本</summary>
 
-备用脚本直接调用 Telegram，无法写入网页安装锁。使用此方式时无需配置 `SETUP_SECRET`。若已配置，先删除并部署。若本地没有源码，请在仓库选择 **Code → Download ZIP** 并解压。PowerShell 脚本仅适用于正式的 `workers.dev` 域名。在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
+备用脚本使用本地输入的值预检 Telegram 身份、群和权限，无法检查云端 DO 绑定或写入网页安装锁。请确保输入与生产环境一致。使用此方式时无需配置 `SETUP_SECRET`。若已配置，先删除并部署。若本地没有源码，请在仓库选择 **Code → Download ZIP** 并解压。PowerShell 脚本仅适用于正式的 `workers.dev` 域名。在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
 
 ```powershell
 pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 ```
 
-按提示输入生产域名，**不要加 /webhook**。确认域名属于自己的 Worker，输入 `YES`，再依次输入 Bot Token 与相同的 Webhook 密钥。输入会被遮挡。脚本自动添加 `/webhook`，保留待处理消息，并核对 Telegram 返回的地址。看到 `Registration verified` 后继续验收。
+按提示输入生产域名，**不要加 /webhook**。确认域名属于自己的 Worker，输入 `YES`，再依次输入 Bot Token、Webhook 密钥、`SUPERGROUP_ID` 和 `ADMIN_IDS`。输入会被遮挡。脚本自动添加 `/webhook`，保留待处理消息，并核对 Telegram 返回的地址。看到 `Registration verified` 后继续验收。
 
-已有 Node.js 24 的环境也可通过可信的密钥管理器向本地进程注入 `BOT_TOKEN`、`WEBHOOK_SECRET`、`WORKER_ORIGIN`，再运行 `node tools/register-webhook.mjs`。二选一即可。不要把密钥写入浏览器地址栏、README、终端命令或 GitHub。
+已有 Node.js 24 的环境也可通过可信的密钥管理器向本地进程注入 `BOT_TOKEN`、`WEBHOOK_SECRET`、`SUPERGROUP_ID`、`ADMIN_IDS`、`WORKER_ORIGIN`，再运行 `node tools/register-webhook.mjs`。二选一即可。不要把密钥写入浏览器地址栏、README、终端命令或 GitHub。
 
 </details>
+
+### 更改 Webhook 域名
+
+1. 保留原 Worker、管理群和 DO。先在 **Settings → Domains & Routes** 绑定新域名，确认 HTTPS 生效。切换期间先保留旧域名。
+2. 在 **Variables and Secrets** 修改 `WEBHOOK_ORIGIN`。只填 `https://新域名`，不附加路径、查询参数或端口。切回正式 `workers.dev` 时删除此变量。另行配置从未用过的 `SETUP_SECRET`，有禁用开关时先移除，一起部署。
+3. **只改变量不会改写 Telegram 回调。** 在新地址按上述步骤重新注册。网页每个 UTC 日最多确认一次注册。同日已注册时等到北京时间次日 08:00 后操作。完成双向测试和私聊 `/diagnose` 后再移除旧域名、删除安装密钥。停服、换机期间请先按原地址完成恢复或切换。
 
 ### 安装验收
 
 | 操作 | 预期结果 |
 | --- | --- |
-| 用普通账号打开机器人，点击开始，发送文字「测试 1」，按提示答题 | 管理群出现独立话题和「测试 1」。如果只发了 `/start`，通过验证后再发一条普通消息才会建话题 |
+| 用普通账号打开机器人，点击开始，完成验证并与上一条消息间隔至少 2 秒，再发送「测试 1」 | 管理群出现独立话题和「测试 1」。如果只发了 `/start`，通过验证后再发一条普通消息才会建话题 |
 | 白名单管理员进入该话题，以个人身份发送「已收到」 | 原私聊收到「已收到」。不要在 General 回复用户 |
 | 管理员进入 General，直接发送 `/usage` | 收到当日汇总。60 秒内重复查询会被忽略 |
 | 可选，用另一账号通过验证后发送相册 | 两个账号对应不同话题，相册与回复均发往各自会话 |
@@ -216,6 +227,26 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 ## 管理员指令
 
+### 启用斜杠菜单
+
+用白名单内的群主或管理员个人账号私聊机器人，发送 `/help` 或单独发送 `/`。机器人会私发全部指令说明，并为该账号的私聊和管理群设置 [Telegram 指令菜单](https://core.telegram.org/bots/api#setmycommands)。以后在输入框键入 `/` 即可查看简短提示。每位管理员分别启用，换机或机器人改名后再次发送 `/help`。菜单可能被客户端缓存，执行管理操作时仍实时检查权限。
+
+| 使用位置 | 指令 | 参数和示例 |
+| --- | --- | --- |
+| 私聊或管理群 | `/help`、`/` | 无参数，结果只发到个人私聊。先在私聊点「开始」。 |
+| 私聊 | `/diagnose` | 无参数查看当前检查和最近一条失败记录。可加正整数任务号，例如 `/diagnose 6`。 |
+| 私聊 | `/start` | 无参数，走普通用户验证流程。 |
+| General | `/status`、`/usage`、`/resume`、`/shutdown` | 无参数，分别查看状态、查看用量、恢复暂停、申请完全停服。 |
+| General | `/pause` | 可选整数分钟数 1 至 525600，例如 `/pause 30`。省略则无限期暂停。 |
+| General | `/migrate` | 可选新机器人数字 ID，例如 `/migrate 123456789`，禁止填写完整 Token。 |
+| General | `/recover 6` | 必填建话题结果不明的任务号。先核对再执行。 |
+| General | `/unban 123456789` | 仅用于解除换机继承封禁，填写用户数字 ID。 |
+| General 或用户话题 | `/cleanup` | 无参数，执行一次有界检查。 |
+
+### 用户话题内的操作
+
+**下表所有指令都不带参数。** 例如打开某用户的独立话题并单独发送 `/ban`，只封禁该话题对应的用户。`/ban @用户名`、`/ban 用户ID`、`/close 话题编号` 都不会执行。发送 `/info` 可先核对目标。
+
 操作者须同时列入 `ADMIN_IDS` 并具备当前管理群的管理员或群主身份。请使用个人身份发言，在对应用户的话题内单独发送以下指令。转发的指令和通过其他机器人发送的指令会被忽略。
 
 | 指令 | 作用 |
@@ -225,6 +256,25 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 | `/ban`、`/unban` | 封禁或解封用户。封禁会清除验证状态，解封后用户需重新验证。 |
 | `/trust` | 将未封禁的用户设为永久信任，免除常规答题验证。 |
 | `/reset` | 清除验证或永久信任状态，用户下次发消息时需要重新答题。 |
+
+### 管理员诊断与错误码
+
+仅接受管理员本人直接发来的私聊 `/diagnose`。检查白名单及原绑定群中的实时身份。如果配置群 ID 填错，且机器人仍能核实原群管理员，可在私聊获得错误码。机器人身份变更、原群不可访问、已完全停服或 Webhook 无法接收时，私聊诊断可能无法回复。请通过授权安装页面或 Cloudflare 日志排查。
+
+| 代码 | 检查重点 |
+| --- | --- |
+| E101、E102 | 群 ID 格式错误，或已确认配置与原绑定、Telegram 返回的 ID 不一致。仅在已签名的安装检查中显示原绑定与当前配置的差异。 |
+| E103、E104、E105 | 无法访问目标群、目标不是超级群、未开启话题。仅凭 `chat not found` 无法认定 ID 错误。 |
+| E106、E107 | 机器人管理员或管理话题权限不足，或白名单内存在非群主、非管理员账号。 |
+| E108、E109、E110 | Telegram 报告群迁移、机器人 ID 不匹配、Token 无法认证。已绑定的数据不会自动改绑。 |
+| E111、E112 | 正式回调地址或数据模式不匹配。 |
+| E201–E205 | 话题不存在、话题关闭、用户不可达、原消息不可用或发送权限不足。 |
+| E206–E210 | 投递位置异常、批次不完整、请求被拒、结果不明或 Telegram 限流。 |
+| E211–E217 | 映射失效、重试停止、权限不足、任务过期、队列已满、数据异常或状态变化导致取消。 |
+
+如果 Telegram 要求退避，诊断会停止，可能没有私聊回复。请稍后再试。\n\n安装预检失败不会调用 `setWebhook`。修正配置后等待至少 60 秒或 Telegram 指定的更长时间，刷新再试。只有全新且尚无业务的安装可在预检失败后修正未确认的绑定。已用过的数据库即使重部署也保留原绑定。检查只能验证机器人能否访问配置的群，无法辨别两个都具备正确权限的群中哪一个符合你的意图。
+
+普通用户收到简短提示和任务号。管理员可在 7 天内私聊 `/diagnose 任务号` 查已记录的失败，换机前记录不展示。只返回分类、任务号和处理建议，不显示聊天正文、凭据或 Telegram 原始错误。`/diagnose` 和 `/help` 分别每 60 秒全机器人最多一次，复用管理员预留额度，按需预留最多 6 次和 5 次 API 调用，不新增任务或闹钟。
 
 ### 临时维护、休假和异常流量
 
@@ -299,7 +349,7 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 ### 管理员共享预留额度
 
-`/shutdown`、`/migrate`（申请与按钮操作各计一次）、`/pause`（含定时暂停）、`/resume`、`/status`、`/ban`、`/close`、`/usage`、`/cleanup` 和 `/recover` 共用一个每日 **60 次**的预留池。正常时先计入普通业务额度。普通接收因用量、全局限流、队列或存储受限时，符合条件的指令才使用预留。所有管理员共同使用这 60 次，`/resume` 没有单独配额。
+`/diagnose`、`/help`、`/shutdown`、`/migrate`（申请与按钮操作各计一次）、`/pause`（含定时暂停）、`/resume`、`/status`、`/ban`、`/close`、`/usage`、`/cleanup` 和 `/recover` 共用一个每日 **60 次**的预留池。正常时先计入普通业务额度。普通接收因用量、全局限流、队列或存储受限时，符合条件的指令才使用预留。所有管理员共同使用这 60 次，`/resume` 没有单独配额。
 
 - 按新入队的指令计数，重复投递和同一任务重试不另扣预留。入队后仍需实时核验管理员身份，核验不通过也会消耗接收额度。保护指令每位管理员最多连续发送 12 次，之后每 5 秒恢复 1 次。
 - 普通消息、`/open`、`/unban` 和 `/trust` 等无法使用预留。达到 Telegram API、SQL 总预算、队列安全上限或平台限额时，管理指令也可能暂时无法处理。`/resume` 只解除管理员设定的暂停。
@@ -312,11 +362,18 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 - `/cleanup` 通常检查一条用户记录，仅在确认话题已失效时重置映射。数据库达到 230 MiB 后改为清理一批过期记录并报告存储状态。若清理后仍超限，检查 Cloudflare 控制台，不要连续重试。删除记录不一定立即缩小数据库文件。
 - `/recover 任务编号` 仅用于创建话题结果不明的情况。先按机器人提示核对未关联的话题，再在 General 中执行。重置后用户需重新发消息，旧消息不会自动重发。
 
+## 防刷与定时清理
+
+- 私聊消息和 `/start` 每个用户每 2 秒最多 1 条。同一相册在 2 秒内最多 10 项合并计时，仍计入每分钟 45 项的个人令牌桶。答题按钮和管理员控制指令独立限流。
+- 10 秒内累计 5 条不同的超速消息，自动静默 10 分钟。超速内容、静默期的消息与答题、手动封禁用户的消息均不回复、不补发。临时静默自动解除，不修改永久封禁。单用户限速无法消除大量账号或平台请求造成的用量风险。
+- 默认每天 **北京时间 03:17** 由 [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) 调用原 DO，按预算清理一批过期数据，不调用 Telegram，不主动探测话题。完全停服、尚未完成初装或刚清理过时跳过。要调整时间，在 `wrangler.toml` 的 `[triggers]` 下修改 UTC 表达式 `crons = ["17 19 * * *"]`，禁用可设 `crons = []` 后部署。
+- 时间触发器与业务清理共用间隔和上限。手动 `/cleanup` 仍可按需核查话题。活跃数据及长期封禁持续增长时，自动清理无法保证数据库永不超限。
+
 ## 用量与隐私
 
 **隐私与清理**　机器人按消息编号转发，不在数据库中保存聊天正文或附件。保留用户 ID、话题映射、封禁、信任及必要的任务记录。利用现有话题索引跳过已关联用户，普通批次最多读取 48 条未关联记录，达到 230 MiB 后最多读取 96 条。每批最多删除 24 条闲置满 30 天且无保护状态的临时用户，保留封禁、信任、关闭、验证有效和建话题待核对记录。
 
-**免费用量说明。** 普通业务每天最多接收 2,000 条新更新，另有 60 次管理员共享预留。每个实例每天最多发起 8,000 次 Telegram API 调用。消息和按钮均计入更新。首次网页注册每次预留两次 API 调用，网页恢复每次预留三至四次，网页换机每次通过预算检查后预留七次。首页查询复用同一个 DO，错误签名在 Worker 边缘拒绝。SQL 读写预算分别为 300 万行与 7.8 万行，接收新消息在预算约 76% 处提前停止，为积压任务留余量。数据库超过 256 MiB 时暂停普通接收，符合条件的管理指令仍可使用预留。以上均为应用侧保护，不能覆盖同一账户的其他项目、全部平台开销或账户改为付费计划后的账单。达到上限可能导致服务暂停，Telegram 重投也有时限。
+**免费用量说明。** 普通业务每天最多接收 2,000 条新更新，另有 60 次管理员共享预留。每个实例每天最多发起 8,000 次 Telegram API 调用。消息和按钮均计入更新。首次网页注册含预检每次预留六次 API 调用，网页恢复每次预留三至四次，网页换机每次通过预算检查后预留七次。首页查询复用同一个 DO，错误签名在 Worker 边缘拒绝。SQL 读写预算分别为 300 万行与 7.8 万行，接收新消息在预算约 76% 处提前停止，为积压任务留余量。数据库超过 256 MiB 时暂停普通接收，符合条件的管理指令仍可使用预留。以上均为应用侧保护，不能覆盖同一账户的其他项目、全部平台开销或账户改为付费计划后的账单。达到上限可能导致服务暂停，Telegram 重投也有时限。
 
 **如何看用量**　`/usage` 显示本机器人的应用计数，包含本次指令和身份检查，快照生成于发出回复之前。SQL 写入预算包含预留量。实际 DO 请求次数、运行时长和账户总用量请在 Cloudflare 控制台查看。当普通额度和共享预留均已用尽时，查询也会暂停。每日计数在 UTC 00:00（北京时间 08:00）重置，数据库占用和队列不清零。
 

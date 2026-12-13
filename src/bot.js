@@ -1,3 +1,4 @@
+import {diagnose} from "./diagnostics.js";
 import {shutdown} from "./shutdown.js";
 import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
 import {telegram} from "./edge.js";
@@ -67,7 +68,7 @@ export class Engine extends Logic {
           return "limited";
         }
         const u=db.user(x.uid);
-        if(u?.ban || (!u && this.env.LEGACY_MODE==="import") ||
+        if(u?.ban || u?.cooldown>now || db.quiet(x.uid) || (!u && this.env.LEGACY_MODE==="import") ||
            !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
         m.pauseNotices=(m.pauseNotices||0)+1;
         m.api++;
@@ -88,6 +89,7 @@ export class Engine extends Logic {
   }
   async accept(x) {
     try {
+      if(x.type==="diagnose") return diagnose(this,x);
       const now=this.now();
       const state=this.db.service;
       if(state.offline) return response(200);
@@ -228,7 +230,7 @@ export class Engine extends Logic {
   }
   async call(method,body,write) {
     this.db.tx(m=>{
-      if(m.api>=LIMITS.api) throw new BudgetError(true);
+      if(m.api>=this.db.limits.api) throw new BudgetError(true);
       if(!this.db.take("out",24,1000)) throw new OutboundBusy();
       m.api++;
       if(write) this.db.run("UPDATE tasks SET phase='sending' WHERE id=?",write.id);
@@ -243,7 +245,7 @@ export class Engine extends Logic {
   }
   async step(row) {
     const db=this.db,x=JSON.parse(row.data);
-    const fail=code=>db.tx(()=>this.fail(row,x,code));
+    const fail=(reason,code)=>db.tx(()=>this.fail(row,x,reason,code));
     const retry=seconds=>db.tx(()=>{
       if(!db.defer(row,seconds*1000)) {
         this.releaseClaim(x);
@@ -260,7 +262,7 @@ export class Engine extends Logic {
     if(actor) {
       const role=await this.role(actor);
       if(role.retry || role.unknown) return retry(role.retry || 3);
-      if(!role.ok) return fail("denied");
+      if(!role.ok) return fail("denied",role.issue);
     }
     if(x.type==="admin" && (x.cmd==="/shutdown" || x.cmd==="/migrate")) return shutdown(this,row,x);
     if(control(x) || (x.type==="admin" && x.cmd==="/usage")) {
@@ -320,9 +322,16 @@ export class Engine extends Logic {
       if(!current || current.thread!==x.topicId || current.epoch!==x.epoch)
         return db.tx(()=>db.finish(row));
     }
-    // Other group notices and callback acknowledgements need no user lookup.
+    // A ban or silence can overtake queued private replies in the pump.
     const uid=x.type==="notice" ? x.chat : x.uid;
-    const u=uid>0 && !["answerNotice","answered"].includes(x.type) ? db.user(uid) : undefined;
+    const u=uid>0 ? db.user(uid) : undefined;
+    if(uid>0 && ["quiz","notice","answerNotice","answered"].includes(x.type) &&
+       (u?.ban || db.quiet(uid))) {
+      return db.tx(()=>{
+        db.finish(row);
+        if(x.type==="quiz") this.releaseClaim(x);
+      });
+    }
     if(x.type==="flush") {
       db.tx(()=>{
         db.finish(row);
@@ -343,7 +352,7 @@ export class Engine extends Logic {
         if(result.missing && u && x.thread===u.thread && !x.actor && x.type==="send") {
           this.lost(u); db.save(u);
         }
-        this.fail(row,x,result.unknown?"unknown":"failed");
+        this.fail(row,x,result.unknown?"unknown":"failed",result.issue);
         return;
       }
       const r=result.result;
@@ -378,7 +387,8 @@ export class Engine extends Logic {
           ((x.ids.length===1 || item.message_thread_id!==undefined) && item.message_thread_id!==u.thread))) {
           for(const item of list) if(item.chat?.id===this.group) db.push({type:"remove",mid:item.message_id});
           this.lost(u); db.save(u);
-          return this.fail(row,x,"misrouted");
+          const wrongGroup=list.some(item=>Number.isSafeInteger(item.chat?.id) && item.chat.id!==this.group);
+          return this.fail(row,x,"misrouted",wrongGroup?"E102":"E206");
         }
       }
       db.finish(row);
@@ -389,7 +399,7 @@ export class Engine extends Logic {
     const db=this.db, size=db.sql.databaseSize;
     const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
     const pending=Math.max(0,(m.pending||0)-1);
-    const reason=intakeLimit({...m,read:m.read+db.outsideReads,pending},size);
+    const reason=intakeLimit({...m,read:m.read+db.outsideReads,pending},size,db.limits);
     const causes=[];
     if(paused(state,now)) causes.push("管理员暂停");
     if(reason) causes.push(reason);
@@ -400,7 +410,7 @@ export class Engine extends Logic {
     if(!causes.length && this.busyUntil>now) causes.push("暂时限流或存储退避");
     const lines=[report(state,now),
       "实际接收 · "+(causes.length?"暂停（"+causes.join("、")+"）":"可接收"),
-      "业务更新 "+m.received+" / "+LIMITS.updates+"，管理预留 "+m.reserved+" / "+LIMITS.reserve,
+      "业务更新 "+m.received+" / "+db.limits.updates+"，管理预留 "+m.reserved+" / "+LIMITS.reserve,
       "待处理 "+pending+"，存储 "+(size/1048576).toFixed(2)+" / "+LIMITS.bytes/1048576+" MiB"];
     if(reason && reason!=="队列" && reason!=="存储")
       lines.push("每日额度于北京时间 08:00 重置。");
@@ -416,11 +426,11 @@ export class Engine extends Logic {
     const date=new Date(day*DAY).toISOString().slice(0,10);
     return [
       "TPChatbot 用量 · "+date+" UTC",
-      "业务更新 "+(today?m.received:0)+" / "+LIMITS.updates,
+      "业务更新 "+(today?m.received:0)+" / "+db.limits.updates,
       "管理指令共用预留 "+(today?m.reserved||0:0)+" / "+LIMITS.reserve,
       "最近用户清理 · 扫描 "+(m.gcStats?.scanned||0)+"，移除 "+(m.gcStats?.removed||0),
       "停服和恢复提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,
-      "Telegram API 预算已用 "+(today?m.api:0)+" / "+LIMITS.api,
+      "Telegram API 预算已用 "+(today?m.api:0)+" / "+db.limits.api,
       "SQL 估算读取 "+(today?m.read+db.outsideReads:0)+" / "+LIMITS.reads+" 行",
       "SQL 估算写入 "+(today?m.write:0)+" / "+LIMITS.writes+" 行",
       "暂停接收阈值 · 读 "+Math.floor(LIMITS.reads*LIMITS.ingress)+" 行，写 "+Math.floor(LIMITS.writes*LIMITS.ingress)+" 行",
@@ -447,8 +457,8 @@ export class Engine extends Logic {
     if(x.type==="flush") delete u.albums[x.k];
     db.save(u);
   }
-  fail(row,x,reason) {
-    this.db.finish(row,reason);
+  fail(row,x,reason,code) {
+    this.db.finish(row,reason,code);
     // Don't treat an ambiguous create as safe to repeat. The ticket is the topic suffix.
     if(reason!=="unknown" || x.type!=="create") this.releaseClaim(x);
     else {
@@ -486,8 +496,16 @@ export class Engine extends Logic {
     });
   }
 
-  // At high storage pressure reclaim expired records instead of probing a topic.
-  // No test messages or automatic deletion on ambiguous Telegram errors.
+  // Scheduled passes only reclaim expired local records. Never probe Telegram.
+  scheduledCleanup() {
+    if(this.env.FREE_PLAN_CONFIRMED!=="yes" || this.installing || this.restoring) return;
+    const cfg=this.db.run("SELECT scope,usage FROM config WHERE id=1");
+    if(cfg.scope!==this.db.scope) return;
+    const m=JSON.parse(cfg.usage);
+    if(m.provisional || m.service?.offline || m.nextGc>this.now()) return;
+    this.pressureCheck=this.gc=this.db.collect();
+  }
+
   async cleanup(row,x) {
     const db=this.db;
     if(db.sql.databaseSize>=LIMITS.pressure) {

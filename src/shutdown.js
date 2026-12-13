@@ -77,7 +77,7 @@ export async function shutdown(bot,row,x) {
     }
     delete m.shutdownRequest;
     // Never erase an interrupted delivery which still needs reconciliation.
-    if(bot.installing || m.api+4>LIMITS.api || m.write>LIMITS.writes-1500 ||
+    if(bot.installing || m.api+4>db.limits.api || m.write>LIMITS.writes-1500 ||
        m.read>LIMITS.reads-2000 || db.run("SELECT 1 FROM tasks WHERE due IS NOT NULL AND phase='sending' LIMIT 1")) {
       db.finish(row);
       bot.notify(bot.group,"注册、投递核对或用量限制尚未解除，未停服。请稍后重新申请。");

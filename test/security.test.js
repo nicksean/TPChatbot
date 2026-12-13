@@ -10,6 +10,14 @@ import { DAY } from "../src/store.js";
 import { runInNewContext } from "node:vm";
 import { createHmac } from "node:crypto";
 
+function readyResult(method,body) {
+  if(method==="getMe") return {is_bot:true,id:555};
+  if(method==="getChat") return {id:-100123,type:"supergroup",is_forum:true};
+  if(method==="getChatMember" && body.user_id===555)
+    return {user:{id:555,is_bot:true},status:"administrator",can_manage_topics:true};
+  if(method==="getChatAdministrators")
+    return [33,44].map(id=>({user:{id,is_bot:false},status:"administrator"}));
+}
 function rig(legacy=false) {
   const raw=new DatabaseSync(":memory:");
   let time=1800000000000, alarm=null, seq=0, topic=100, fixture=0;
@@ -35,6 +43,8 @@ function rig(legacy=false) {
     calls.push({method,...body});
     const special=state.override?.(method,body);
     if(special) return special;
+    const ready=readyResult(method,body);
+    if(ready) return {ok:true,result:ready};
     if(method==="getChatMember") return {ok:true,result:{user:{id:body.user_id},
       status:roles.has(body.user_id)?"administrator":"member"}};
     if(["closeForumTopic","reopenForumTopic"].includes(method)) return {ok:true,result:true};
@@ -114,7 +124,7 @@ test("single-use callback, exact identity, pending forward, no duplicate topic",
 });
 test("absolute challenge expiry and bounded pending buffer",async()=>{
   const h=rig();await h.send(h.pm(11,1));const c=h.db.user(11).challenge;
-  h.advance(170000);for(let i=2;i<=12;i++) await h.send(h.pm(11,i));
+  h.advance(148000);for(let i=2;i<=12;i++) { h.advance(2000);await h.send(h.pm(11,i)); }
   assert.equal(h.db.user(11).challenge.until,c.until);
   assert.equal(h.db.user(11).pending.length,5);
   h.advance(10001);await h.send(h.answer(11,c));assert.equal(h.db.user(11).verified,0);
@@ -146,7 +156,7 @@ test("fresh role check: removed admin cannot flush or trust",async()=>{
 });
 test("ban invalidates queued album and old challenge",async()=>{
   const h=rig();h.seed(11,81);await h.send(h.pm(11,1,"23"));
-  await h.send(h.admin(81,"/reset"));await h.send(h.pm(11,2));const c=h.db.user(11).challenge;
+  await h.send(h.admin(81,"/reset"));h.advance(2000);await h.send(h.pm(11,2));const c=h.db.user(11).challenge;
   await h.send(h.admin(81,"/ban"));await h.send(h.answer(11,c));h.advance(3000);await h.pump();
   assert.equal(h.count("forwardMessage"),0);assert.equal(h.db.user(11).ban,true);
   await h.send(h.admin(81,"/unban"));assert.equal(h.db.user(11).verified,0);
@@ -155,7 +165,7 @@ test("close, open and stale control events",async()=>{
   const h=rig();h.seed(11,81);const stale=h.admin(81,"/open");
   await h.send(h.admin(81,"/close"));await h.send(stale);await h.send(h.pm(11,2));
   assert.equal(h.count("forwardMessage"),0);
-  await h.send(h.admin(81,"/open"));await h.send(h.pm(11,3));
+  await h.send(h.admin(81,"/open"));h.advance(2000);await h.send(h.pm(11,3));
   assert.equal(h.count("forwardMessage"),1);
 });
 test("429 honors retry_after and retries once after restart",async()=>{
@@ -190,9 +200,11 @@ test("bounded retries with no false delivery notice",async()=>{
   assert.ok(!h.calls.some(c=>c.text?.includes("已送达")));
 });
 test("global and per user token buckets refill by time",()=>{
-  const h=rig();for(let i=0;i<45;i++) assert.equal(h.db.admit({type:"private",uid:11,mid:i,update:i}),"queued");
+  const h=rig();
+  assert.equal(h.db.admit({type:"private",uid:11,mid:1,update:1}),"queued");
+  h.advance(1999);
   assert.equal(h.db.admit({type:"private",uid:11,mid:49,update:49}),"limited");
-  h.advance(1400);assert.equal(h.db.admit({type:"private",uid:11,mid:50,update:50}),"queued");
+  h.advance(1);assert.equal(h.db.admit({type:"private",uid:11,mid:50,update:50}),"queued");
   h.db.tx(()=>{for(let i=0;i<8;i++) assert.ok(h.db.take("callback",8,60000));assert.equal(h.db.take("callback",8,60000),false);});
 });
 test("admission, row and storage budgets fail closed; UTC day resets",async t=>{
@@ -349,7 +361,7 @@ test("actual page button signs locally, registers only the displayed URL, verifi
     assert.equal(new URL(url).origin,"https://api.telegram.org");
     const method=url.split("/").pop();
     calls.push([method,JSON.parse(options.body)]);
-    return Response.json({ok:true,result:method==="setWebhook"?true:{url:origin+"/webhook"}});
+    return Response.json({ok:true,result:readyResult(method,JSON.parse(options.body))??(method==="setWebhook"?true:{url:origin+"/webhook"})});
   });
   const html=await (await webhook(new Request(origin+"/"),h.env)).text();
   const nodes={target:{textContent:html.match(/<code id="target">([^<]+)</)[1]},
@@ -366,18 +378,24 @@ test("actual page button signs locally, registers only the displayed URL, verifi
   await Promise.all([nodes.register.onclick(),nodes.register.onclick()]);
   assert.equal(nodes.secret.value,"");
   assert.equal(nodes.register.textContent,"注册成功");
-  assert.deepEqual(calls,[["setWebhook",{url:origin+"/webhook",secret_token:h.env.WEBHOOK_SECRET,
+  assert.deepEqual(calls.slice(0,4),[["getMe",{}],["getChat",{chat_id:-100123}],
+    ["getChatMember",{chat_id:-100123,user_id:555}],["getChatAdministrators",{chat_id:-100123}]]);
+  assert.deepEqual(calls.slice(4),[["setWebhook",{url:origin+"/webhook",secret_token:h.env.WEBHOOK_SECRET,
     allowed_updates:["message","callback_query"],drop_pending_updates:false,max_connections:4}],["getWebhookInfo",{}]]);
   assert.equal((await setupRequest(h.env)).status,404);
-  assert.equal(calls.length,2);
+  assert.equal(calls.length,6);
 });
 
 test("setup never reports success on error, Telegram throttling or mismatched callback URL",async t=>{
   let now=Date.now()+60000;
   t.mock.method(Date,"now",()=>now);
   let response;
-  t.mock.method(globalThis,"fetch",async url=>url.endsWith("/getWebhookInfo")?
-    Response.json({ok:true,result:{url:"https://other.invalid/webhook"}}):response());
+  t.mock.method(globalThis,"fetch",async(url,init)=>{
+    const ready=readyResult(url.split("/").pop(),JSON.parse(init.body));
+    if(ready) return Response.json({ok:true,result:ready});
+    return url.endsWith("/getWebhookInfo")?
+      Response.json({ok:true,result:{url:"https://other.invalid/webhook"}}):response();
+  });
   for (const [status,handler] of [
     [502,()=>Response.json({ok:true,result:true})],
     [502,()=>Response.json({ok:false,description:"555:"+"X".repeat(32)},{status:400})],
@@ -393,7 +411,7 @@ test("setup never reports success on error, Telegram throttling or mismatched ca
 });
 
 function installed(h) {
-  h.override=method=>method==="setWebhook"?{ok:true,result:true}:{ok:true,result:{url:origin+"/webhook"}};
+  h.override=method=>method==="setWebhook"?{ok:true,result:true}:method==="getWebhookInfo"?{ok:true,result:{url:origin+"/webhook"}}:null;
 }
 test("setup accepts only an independent, lowercase 32-hex installation secret",async()=>{
   const h=rig(); h.env.WEBHOOK_SECRET="c".repeat(32);
@@ -412,7 +430,7 @@ test("simultaneous registrations, independent Worker isolates and restart share 
   assert.equal(h.count("setWebhook"),1);
   assert.equal(h.count("getWebhookInfo"),1);
   const usage=h.db.run("SELECT usage FROM config").usage;
-  assert.equal(JSON.parse(usage).api,2);
+  assert.equal(JSON.parse(usage).api,6);
   assert.ok(!usage.includes(h.env.SETUP_SECRET) && !usage.includes(h.env.WEBHOOK_SECRET));
   h.restart();
   for(const path of ["/","/setup"]) assert.equal((await webhook(new Request(origin+path),{...h.env})).status,404);
@@ -428,7 +446,7 @@ test("simultaneous registrations, independent Worker isolates and restart share 
   assert.equal(h.count("setWebhook"),2);
 });
 test("uncertain setWebhook is locked even when engine restarts",async()=>{
-  const h=rig();h.override=()=>({unknown:true});
+  const h=rig();h.override=m=>m==="setWebhook"?{unknown:true}:null;
   assert.equal((await setupRequest(h.env)).status,502);
   h.restart();h.advance(DAY);
   assert.equal((await setupRequest({...h.env})).status,502);
@@ -436,7 +454,7 @@ test("uncertain setWebhook is locked even when engine restarts",async()=>{
 });
 test("explicit Telegram rejection consumes proof and enforces cooldown and retry_after",async()=>{
   const h=rig(),time=Date.now()-100;
-  h.override=()=>({retry:90});
+  h.override=m=>m==="setWebhook"?{retry:90}:null;
   assert.equal((await setupRequest(h.env,{time})).status,429);
   h.restart();h.advance(61000);installed(h);
   assert.equal((await setupRequest(h.env)).status,429);
@@ -445,8 +463,8 @@ test("explicit Telegram rejection consumes proof and enforces cooldown and retry
   assert.equal((await setupRequest(h.env)).status,200);
   assert.equal(h.count("setWebhook"),2);
 });
-test("setup requires budget for both API calls and fails closed on storage errors",async()=>{
-  const h=rig();installed(h);h.db.tx(m=>m.api=7999);
+test("setup requires budget for preflight and registration and fails closed on storage errors",async()=>{
+  const h=rig();installed(h);h.db.tx(m=>m.api=7995);
   assert.equal((await setupRequest(h.env)).status,503);
   h.db.tx(m=>m.api=0);
   h.ctx.storage.transactionSync=()=>{throw Error("unavailable");};
@@ -528,7 +546,7 @@ test("idle queues cancel watchdogs and 429 schedules only the actual retry",asyn
   await h.send(h.pm(11,1));
   assert.equal(await storage.getAlarm(),null);
   h.override=m=>m==="forwardMessage" && h.count(m)===2?{retry:120}:null;
-  await h.send(h.pm(11,2));
+  h.advance(2000);await h.send(h.pm(11,2));
   assert.equal(await storage.getAlarm(),h.now()+120000);
   h.restart();h.advance(120000);await storage.deleteAlarm();await h.bot.drain();
   assert.equal(h.count("forwardMessage"),3);
@@ -594,7 +612,7 @@ test("new admissions during outbound I/O use one pump and leave no alarm",async(
     if(method==="forwardMessage" && h.count(method)===1) {started.resolve();return release.promise;}
   };
   await h.request(h.pm(11,1));await started.promise;
-  await Promise.all([2,3,4].map(mid=>h.request(h.pm(11,mid))));
+  for(const mid of [2,3,4]) { h.advance(2000);await h.request(h.pm(11,mid)); }
   assert.equal(h.count("forwardMessage"),1);
   release.resolve({ok:true,result:{message_id:91,message_thread_id:81,chat:{id:-100123}}});
   await h.pump();assert.equal(h.count("forwardMessage"),4);
@@ -678,7 +696,7 @@ test("definitive topic failure clears pending references and allows a fresh mess
   await h.send(h.pm(11,1));
   assert.deepEqual(h.db.user(11).pending,[]);
   h.override=undefined;
-  await h.send(h.pm(11,2));
+  h.advance(2000);await h.send(h.pm(11,2));
   assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[2]);
 });
 test("persistent storage maintenance failure backs off without spinning on the head",async()=>{
@@ -730,16 +748,17 @@ test("usage obeys its own cooldown, does not block moderation, rechecks permissi
 test("Worker suppresses only a confirmed user's exhausted bucket and preserves auth and refill",async t=>{
   const h=rig();t.mock.method(Date,"now",h.now);
   for(let i=1;i<=100;i++) assert.equal(await h.send(h.pm(11,i)),200);
-  assert.equal(h.stubCalls,45);
+  assert.equal(h.stubCalls,6);
   assert.equal(await h.request(h.pm(11,101),{auth:""}),403);
   await h.send(h.pm(12,1));
-  assert.equal(h.stubCalls,46);
+  assert.equal(h.stubCalls,7);
   await h.send(h.answer(11,h.db.user(11).challenge));
-  assert.equal(h.stubCalls,47);
-  h.advance(1400);
+  assert.equal(h.stubCalls,7);
+  assert.equal(h.count("answerCallbackQuery"),0);
+  h.advance(600001);
   await h.send(h.pm(11,102));
-  assert.equal(h.stubCalls,48);
-  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,48);
+  assert.equal(h.stubCalls,8);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,3);
 });
 test("warm and cold Worker instances both obey the shared DO bucket",async()=>{
   const h=rig();
@@ -750,7 +769,7 @@ test("warm and cold Worker instances both obey the shared DO bucket",async()=>{
   },body:JSON.stringify(h.pm(11,55))});
   const result=await webhook(request,{...h.env});
   assert.equal(result.status,200);assert.equal(result.headers.get("X-Bucket-Wait"),null);
-  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,45);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,1);
 });
 test("shared buckets migrate from rates and roll back with config and job claims",()=>{
   const h=rig();
@@ -1260,7 +1279,7 @@ test("a pressure cleanup command reclaims at most one batch, including on cold s
 });
 test("mixed messages report only the buffered items in the current album",async()=>{
   const h=rig();
-  await h.send(h.pm(11,1));await h.send(h.pm(11,2));
+  await h.send(h.pm(11,1));h.advance(2000);await h.send(h.pm(11,2));h.advance(2000);
   for(let i=3;i<=8;i++) await h.send(h.pm(11,i,"mixed"));
   assert.match(h.calls.at(-1).text,/本相册已暂存 3 项/);
 });
@@ -1643,7 +1662,7 @@ test("migration isolates old topics, trust, pending albums, challenges and updat
   assert.ok(h.db.user(12).ban);
   await h.post(h.admin(0,"/unban 12"));
   assert.equal(h.db.user(12).ban,false);
-  await h.post(h.pm(12,4));assert.ok(h.db.user(12).challenge);
+  h.advance(2000);await h.post(h.pm(12,4));assert.ok(h.db.user(12).challenge);
 });
 test("migration rejects bad signatures, origins, old secrets, swapped targets and missing privileges before registration",async t=>{
   const h=stopRig();t.mock.method(Date,"now",h.now);
@@ -1799,4 +1818,299 @@ test("migration enforces retry_after and daily API budget without accepting a di
   h.db.run("UPDATE config SET usage=?",JSON.stringify(m));
   assert.equal((await switchRequest(h,p)).status,503);
   assert.equal(h.count("setWebhook"),1);
+});
+
+function probe(h,cmd="/diagnose",uid=33) {
+  const x=h.pm(uid,1000+h.stubCalls,"",cmd);
+  x.message.date=Math.floor(h.now()/1000);
+  return x;
+}
+test("preflight rejects malformed settings only after proof without a storage visit",async()=>{
+  for(const [name,issue] of [["SUPERGROUP_ID","E101"],["ADMIN_IDS","E107"]]) {
+    const h=rig();h.env[name]="bad";
+    const page=await webhook(new Request(origin),h.env);
+    assert.equal(page.status,200);
+    assert.ok(!(await page.text()).includes(issue));
+    assert.equal((await setupRequest(h.env,{secret:"a".repeat(32)})).status,403);
+    const res=await setupRequest(h.env);
+    assert.equal(res.status,400);assert.match(await res.text(),new RegExp(issue));
+    assert.equal(h.stubCalls,0);
+  }
+});
+test("all Telegram preflight failures block registration, consume proof and leave no secret or raw error",async()=>{
+  for(const [method,answer,code] of [
+    ["getMe",{issue:"E110"},"E110"],
+    ["getMe",{ok:true,result:{id:666,is_bot:true}},"E109"],
+    ["getChat",{ok:true,result:{id:-100999}},"E102"],
+    ["getChat",{issue:"E103"},"E103"],
+    ["getChat",{ok:true,result:{id:-100123,type:"channel"}},"E104"],
+    ["getChat",{ok:true,result:{id:-100123,type:"supergroup"}},"E105"],
+    ["getChatMember",{ok:true,result:{user:{id:555},status:"administrator"}},"E106"],
+    ["getChatAdministrators",{ok:true,result:[{user:{id:33},status:"creator"}]},"E107"],
+    ["getChat",{issue:"E108"},"E108"],["getChat",{retry:90},"E210"],["getChat",{unknown:true},"E209"]
+  ]) {
+    const h=rig(),time=Date.now();
+    h.override=m=>m===method?{...answer,description:"unsafe-secret"}:null;
+    const res=await setupRequest(h.env,{time});
+    assert.equal(res.status,answer.retry?429:502);
+    const text=await res.text();assert.ok(text.includes(code),text);
+    assert.doesNotMatch(text,/unsafe-secret|-100123/);
+    assert.equal(h.count("setWebhook"),0);
+    assert.equal((await setupRequest({...h.env},{time})).status,429);
+    h.advance(100000);h.restart();
+    assert.equal((await setupRequest({...h.env},{time})).status,403);
+    assert.equal(h.count("setWebhook"),0);
+  }
+});
+test("correction after failed first setup seals only a provisional scope, real bindings never move",async()=>{
+  const h=rig();h.env.SUPERGROUP_ID="-100999";h.restart();
+  installed(h);
+  const time=Date.now()-100;
+  assert.match(await (await setupRequest(h.env,{time})).text(),/E102/);
+  h.advance(61000);h.env.SUPERGROUP_ID="-100456";h.restart();
+  h.override=m=>m==="getChat"?{ok:true,result:{type:"supergroup",is_forum:true,id:-100456}}:
+    m==="setWebhook"?{ok:true,result:true}:m==="getWebhookInfo"?{ok:true,result:{url:origin+"/webhook"}}:null;
+  assert.equal((await setupRequest({...h.env})).status,200);
+  assert.equal(config(h).provisional,undefined);
+  assert.equal(h.db.run("SELECT scope FROM config").scope,"555:-100456:fresh");
+  h.advance(DAY);h.env.SUPERGROUP_ID="-100777";h.env.SETUP_SECRET="a".repeat(32);h.restart();
+  const html=await (await webhook(new Request(origin),{...h.env})).text();
+  assert.doesNotMatch(html,/-100456|-100777|E102/);
+  assert.equal((await setupRequest({...h.env},{secret:"f".repeat(32)})).status,403);
+  const denied=await setupRequest({...h.env});
+  assert.equal(denied.status,409);assert.match(await denied.text(),/E102.*-100777.*-100456/);
+  h.env.BOT_TOKEN="666:"+"X".repeat(32);h.restart();
+  assert.match(await (await setupRequest({...h.env})).text(),/E109/);
+  assert.equal(h.count("setWebhook"),1);
+});
+test("private diagnosis checks the binding's live actor, redacts data, no queue or alarm and survives restart",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.seed(11,81);
+  const fwd=probe(h);fwd.message.forward_origin={};
+  const old=probe(h);old.message.date-=61;
+  const via=probe(h);via.message.via_bot={id:123};
+  for(const bad of [h.admin(0,"/diagnose"),probe(h,"/diagnose",99),probe(h,"/diagnose 6;DROP"),old,fwd,via])
+    await h.post(bad);
+  assert.equal(h.stubCalls,0);
+  h.env.SUPERGROUP_ID="-100999";h.restart();
+  const first=probe(h);
+  await h.post(first);
+  assert.equal(h.calls[0].chat_id,-100123);
+  const sent=h.calls.at(-1);assert.equal(sent.chat_id,33);assert.ok(sent.protect_content);
+  assert.match(sent.text,/E102/);assert.doesNotMatch(sent.text,/-100|555:|https/);
+  for(let i=0;i<10;i++) await h.post(probe(h));
+  assert.equal(h.stubCalls,1);
+  h.restart();
+  const colder=await webhook(new Request(origin+"/webhook",{method:"POST",headers:{"Content-Type":"application/json",
+    "X-Telegram-Bot-Api-Secret-Token":h.env.WEBHOOK_SECRET},body:JSON.stringify(probe(h))}),{...h.env});
+  assert.equal(colder.status,200);assert.equal(h.count("sendMessage"),1);
+  assert.equal(h.db.due(),undefined);assert.equal(await h.ctx.storage.getAlarm(),null);
+  h.advance(61000);h.env.SUPERGROUP_ID="wrong";h.restart();
+  await h.post(probe(h));assert.match(h.calls.at(-1).text,/E101/);
+  h.roles.delete(33);h.advance(61000);await h.post(probe(h));
+  assert.equal(h.count("sendMessage"),2);
+  assert.equal(await h.request(h.pm(11,1)),503);
+});
+test("Telegram errors use allowlisted causes, never infer an ID change from chat not found",async t=>{
+  const h=rig();let error;
+  t.mock.method(globalThis,"fetch",async()=>Response.json({ok:false,...error},{status:400}));
+  for(const [method,description,parameters,expected] of [
+    ["getChat","chat not found",{},"E103"],["getChat","migrate",{migrate_to_chat_id:-100123},"E108"],
+    ["createForumTopic","not enough rights to create a topic",{},"E106"],
+    ["forwardMessage","message thread not found",{},"E201"],["forwardMessage","TOPIC_CLOSED",{},"E202"],
+    ["forwardMessage","message can't be forwarded",{},"E204"],["forwardMessage","OTHER",{},"E208"]
+  ]) {
+    error={description:description+" TOKEN_PRIVATE",parameters};
+    const r=await telegram(h.env,method,{chat_id:-100123});
+    assert.equal(r.issue,expected);assert.ok(!JSON.stringify(r).includes("TOKEN_PRIVATE"));
+  }
+});
+test("failed delivery has a private task lookup and public-safe receipt, lookup expires",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  h.intercept=m=>m==="forwardMessage"?{rejected:true,issue:"E103",description:"private-error"}:null;
+  await h.post(h.pm(11,1));
+  const row=h.db.run("SELECT id,data FROM tasks WHERE due IS NULL");
+  assert.equal(JSON.parse(row.data).code,"E103");assert.doesNotMatch(row.data,/private-error/);
+  const receipt=h.calls.find(c=>c.method==="sendMessage");
+  assert.match(receipt.text,/任务/);assert.doesNotMatch(receipt.text,/E103|-100123|private-error/);
+  await h.post(probe(h,"/diagnose "+row.id));
+  assert.match(h.calls.at(-1).text,/任务 \d+ · 转发或回复\nE103/);
+  h.advance(8*DAY);await h.post(probe(h,"/diagnose "+row.id));
+  assert.match(h.calls.at(-1).text,/未找到/);
+  assert.equal(h.count("forwardMessage"),1);
+});
+test("private probes obey API cap, shared reserve and offline state; no extra calls in ordinary delivery",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.post(h.pm(11,1));assert.deepEqual(h.calls.map(c=>c.method),["forwardMessage"]);
+  h.db.tx(m=>{m.received=2000;m.api=7995;});
+  await h.post(probe(h));assert.equal(h.count("getMe"),0);
+  h.db.tx(m=>{m.api=1;});await h.post(probe(h));
+  assert.equal(config(h).reserved,1);assert.equal(config(h).api,7);
+  h.advance(61000);await h.stop();h.advance(61000);
+  const n=h.calls.length;await h.post(probe(h));await h.post(probe(h,"/help"));
+  assert.equal(h.calls.length,n);
+});
+test("scoped private and member menus require live admin, mention must match getMe, commands never affect other topics",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.intercept=m=>m==="getMe"?{ok:true,result:{id:555,is_bot:true,username:"DemoTestBot"}}:
+    m==="setMyCommands"?{ok:true,result:true}:null;
+  await h.post(probe(h,"/",99));assert.equal(h.stubCalls,0);
+  h.roles.delete(44);await h.post(probe(h,"/help",44));assert.equal(h.count("setMyCommands"),0);
+  h.advance(61000);await h.post(probe(h,"/"));
+  const menus=h.calls.filter(c=>c.method==="setMyCommands");
+  assert.deepEqual(menus.map(c=>c.scope),[{type:"chat",chat_id:33},{type:"chat_member",chat_id:-100123,user_id:33}]);
+  assert.equal(h.calls.at(-1).chat_id,33);assert.match(h.calls.at(-1).text,/\/ban .*无参数/);
+  assert.ok(menus[1].commands.some(c=>c.command==="recover" && c.description.includes("任务号")));
+  h.seed(11,81);h.seed(12,82);
+  await h.post(h.admin(81,"/ban@OtherTestBot"));await h.post(h.admin(81,"/ban 12"));
+  assert.equal(h.db.user(11).ban,false);
+  await h.post(h.admin(81,"/ban@DemoTestBot"));assert.ok(h.db.user(11).ban);
+  assert.equal(h.db.user(12).ban,false);
+});
+test("bounded scheduled cleanup never probes Telegram or creates alarms, protects bans, ignores repeated ticks",async()=>{
+  const h=rig();h.seed(11,81);h.seed(12,null);
+  h.db.tx(()=>{
+    for(let uid=30;uid<100;uid++) h.db.save({uid,thread:null,ban:uid===35,verified:0,albums:{},pending:[]});
+  });
+  h.advance(31*DAY);
+  h.bot.scheduledCleanup();
+  assert.equal(config(h).gcStats.removed,24);assert.ok(h.db.user(35).ban);
+  assert.equal(h.db.user(12).verified,"trusted");assert.equal(h.db.lookup(81),11);
+  const before=h.db.run("SELECT total_changes() n").n;
+  h.bot.scheduledCleanup();
+  assert.equal(h.db.run("SELECT total_changes() n").n,before);
+  assert.equal(await h.ctx.storage.getAlarm(),null);assert.equal(h.calls.length,0);
+  assert.equal(await h.request({}, {path:"/maintenance"}),404);
+});
+test("configurable budget never exceeds Free ceiling and survives deployment without resetting counts",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.pm(11,1));
+  h.env.DAILY_UPDATE_LIMIT="1";h.env.DAILY_API_LIMIT="500";h.restart();
+  h.advance(2100);assert.equal(await h.request(h.pm(11,2)),503);
+  assert.match(h.bot.usage(),/业务更新 1 \/ 1/);assert.match(h.bot.usage(),/API 预算已用 1 \/ 500/);
+  h.env.DAILY_UPDATE_LIMIT="2001";assert.throws(()=>h.restart(),/invalid daily budget/);
+  h.env.DAILY_UPDATE_LIMIT="0";assert.throws(()=>h.restart(),/invalid daily budget/);
+});
+test("flood strikes ignore repeated rejected updates; automatic silence persists across isolates and does not affect other users",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  await h.send(h.pm(11,1));
+  const denied=h.pm(11,2);
+  for(let i=0;i<10;i++) {await h.send(denied);h.restart();}
+  h.advance(2000);await h.send(h.pm(11,3));
+  assert.equal(h.count("forwardMessage"),2);
+  for(let i=4;i<=7;i++) await h.send(h.pm(11,i));
+  h.advance(11000);h.restart();
+  assert.ok(h.db.quiet(11));assert.equal(h.db.user(11).ban,false);
+  await h.send(h.pm(12,1));assert.equal(h.count("forwardMessage"),3);
+  await h.send(h.admin(0,"/pause"));const r=await h.request(h.pm(11,8));
+  assert.equal(r,200);assert.equal(h.lastResponse.headers.get("content-type")?.includes("application/json")||false,false);
+  await h.send(h.admin(0,"/resume"));h.advance(600000);await h.send(h.pm(11,9));
+  assert.equal(h.count("forwardMessage"),4);
+});
+
+test("a rejected ten-item album is one strike; subsequent legitimate album still forwards",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.pm(11,1));
+  for(let i=2;i<=11;i++) await h.send(h.pm(11,i,"late"));
+  assert.equal(h.db.quiet(11),false);assert.equal(h.count("sendMessage"),0);
+  h.advance(2000);
+  for(let i=12;i<=21;i++) await h.send(h.pm(11,i,"fresh"));
+  h.advance(2100);await h.pump();
+  assert.equal(h.count("forwardMessages"),1);
+  assert.equal(h.calls.at(-1).message_ids.length,10);
+});
+test("flood penalty cancels delayed private bot notices, pause notices and quiz callbacks",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);
+  h.db.tx(()=>h.db.push({type:"notice",chat:11,text:"should-stay-local"},5000));
+  for(let i=1;i<=6;i++) await h.send(h.pm(11,i));
+  h.advance(6000);await h.pump();
+  assert.ok(!h.calls.some(c=>c.text==="should-stay-local"));
+  h.advance(60000);h.restart();await h.send(h.admin(0,"/pause"));
+  const req=new Request(origin+"/webhook",{method:"POST",headers:{"Content-Type":"application/json",
+    "X-Telegram-Bot-Api-Secret-Token":h.env.WEBHOOK_SECRET},body:JSON.stringify(h.pm(11,99))});
+  const res=await webhook(req,{...h.env});
+  assert.equal(res.status,200);assert.ok(!res.headers.get("content-type")?.includes("json"));
+});
+test("manual bans suppress pending callback acknowledgements and edits without notices",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.tx(()=>{
+    h.db.push({type:"answerNotice",uid:11,cb:"999",text:"old"},3000);
+    h.db.push({type:"answered",uid:11,mid:10},3000);
+  });
+  await h.send(h.admin(81,"/ban"));
+  h.advance(4000);await h.pump();
+  assert.equal(h.count("answerCallbackQuery"),0);assert.equal(h.count("editMessageText"),0);
+  assert.equal(h.db.due(),undefined);assert.ok(h.db.user(11).ban);
+});
+test("origin change requires a new signed registration and refuses proofs for the previous hostname",async()=>{
+  const h=rig();installed(h);
+  assert.equal((await setupRequest(h.env,{time:Date.now()-1000})).status,200);
+  const base="https://changed.example.org";
+  h.advance(DAY);h.env.WEBHOOK_ORIGIN=base+"/";h.env.SETUP_SECRET="f".repeat(32);h.restart();
+  const override=h.override;
+  h.override=m=>m==="getWebhookInfo"?{ok:true,result:{url:base+"/webhook"}}:override(m);
+  assert.equal((await setupRequest({...h.env})).status,400);
+  assert.equal((await setupRequest({...h.env},{host:base,origin:base})).status,403);
+  assert.equal(h.count("setWebhook"),1);
+  const res=await setupRequest({...h.env},{host:base,origin:base,signOrigin:base});
+  assert.equal(res.status,200);
+  assert.equal(h.calls.filter(c=>c.method==="setWebhook").at(-1).url,base+"/webhook");
+});
+test("wrong live webhook is privately diagnosed without disclosing the foreign URL or changing it",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.url="https://foreign.example.org/credential";
+  await h.post(probe(h));
+  assert.match(h.calls.at(-1).text,/E111/);
+  assert.doesNotMatch(h.calls.at(-1).text,/foreign|credential/);
+  assert.equal(h.count("setWebhook"),0);assert.equal(h.count("deleteWebhook"),0);
+});
+test("scheduled cleanup skips offline and unconfirmed installations, respecting API and SQL ceilings",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.bot.scheduledCleanup();assert.equal(config(h).gcStats,undefined);
+  await h.stop();h.advance(2*DAY);
+  const snapshot=JSON.stringify(config(h));h.bot.scheduledCleanup();
+  assert.equal(JSON.stringify(config(h)),snapshot);
+  const k=rig();k.db.tx(m=>{m.write=77800;});
+  k.bot.scheduledCleanup();assert.equal(config(k).gcStats,undefined);
+  assert.equal(k.calls.length,0);
+});
+
+test("standalone Node registration checks permissions before writing and does not log secrets",async t=>{
+  const previous=process.exitCode;
+  const h=rig(),methods=[];
+  const vars={BOT_TOKEN:h.env.BOT_TOKEN,WEBHOOK_SECRET:h.env.WEBHOOK_SECRET,ADMIN_IDS:"33",
+    SUPERGROUP_ID:"-100123",WORKER_ORIGIN:origin};
+  const saved=Object.fromEntries(Object.keys(vars).map(k=>[k,process.env[k]]));
+  const reports=[];
+  t.mock.method(console,"log",msg=>reports.push(msg));
+  t.mock.method(console,"error",msg=>reports.push(msg));
+  let permission=false;
+  t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    const method=url.split("/").at(-1),body=JSON.parse(opts.body);
+    methods.push(method);
+    const result=readyResult(method,body)??(method==="setWebhook"?true:{url:origin+"/webhook"});
+    if(method==="getChatMember") result.can_manage_topics=permission;
+    return Response.json({ok:true,result});
+  });
+  try {
+    Object.assign(process.env,vars);
+    await import("../tools/register-webhook.mjs?missing");
+    assert.equal(process.exitCode,1);assert.match(reports[0],/E106/);
+    assert.ok(!methods.includes("setWebhook"));
+    permission=true;process.exitCode=0;
+    await import("../tools/register-webhook.mjs?ready");
+    assert.equal(process.exitCode,0);
+    assert.deepEqual(methods.slice(-2),["setWebhook","getWebhookInfo"]);
+    assert.ok(!reports.join("").includes(vars.BOT_TOKEN));
+  } finally {
+    process.exitCode=previous;
+    for(const [k,v] of Object.entries(saved)) if(v===undefined) delete process.env[k]; else process.env[k]=v;
+  }
+});
+
+test("diagnostics honor Telegram retry_after even across cold starts and never send on a blocked probe",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.intercept=m=>m==="getChat"?{retry:120}:null;
+  await h.post(probe(h));assert.equal(h.count("sendMessage"),0);
+  h.advance(61000);h.restart();h.intercept=null;
+  await h.post(probe(h));assert.equal(h.count("getChat"),1);
+  h.advance(60000);await h.post(probe(h));assert.equal(h.count("sendMessage"),1);
 });

@@ -1,3 +1,4 @@
+import { rejection, validGroup, validAdmins } from "./issues.js";
 import { protectedCommand } from "./service.js";
 import { setup, recoveryPage, destination } from "./setup.js";
 
@@ -9,13 +10,12 @@ const id = n => Number.isSafeInteger(n) && n > 0;
 const commands = new Set(["/open","/close","/ban","/unban","/reset","/trust","/info","/cleanup","/usage"]);
 const ok = () => new Response("OK");
 const reject = status => new Response(null, {status});
-function configured(env) {
+export function configured(env,skipGroup=false) {
   return env.FREE_PLAN_CONFIRMED === "yes" && env.BOT &&
     /^[1-9]\d*:[\w-]{20,}$/.test(env.BOT_TOKEN || "") &&
-    /^-100\d+$/.test(env.SUPERGROUP_ID || "") && Number.isSafeInteger(Number(env.SUPERGROUP_ID)) &&
+    (skipGroup || validGroup(env.SUPERGROUP_ID)) &&
     /^[\w-]{32,256}$/.test(env.WEBHOOK_SECRET || "") &&
-    /^[1-9]\d*(,[1-9]\d*)*$/.test(env.ADMIN_IDS || "") &&
-    env.ADMIN_IDS.split(",").every(x => id(Number(x))) &&
+    validAdmins(env.ADMIN_IDS) &&
     (env.LEGACY_MODE === "fresh" || (env.LEGACY_MODE === "import" && env.TOPIC_MAP));
 }
 
@@ -56,6 +56,15 @@ function normalize(u, env) {
   if (typeof group !== "string" || !/^[\w-]{0,128}$/.test(group)) return;
   const content = text || ["photo","video","voice","audio","document","animation","sticker",
     "video_note","contact","location","venue","poll","dice"].some(k => m[k]);
+  const help=text==="/" || text==="/help";
+  const probe=priv && /^\/diagnose(?: ([1-9]\d{0,15}))?$/.exec(text);
+  const indirect=m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
+    m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot || m.business_connection_id;
+  if(help || probe) {
+    if(!sent || !env.ADMIN_IDS.split(",").includes(String(uid)) || group || indirect ||
+       (probe?.[1] && !id(Number(probe[1])))) return;
+    return {type:"diagnose",help,uid,mid,sent,task:probe?.[1]?Number(probe[1]):undefined};
+  }
   if (priv) {
     if (!content || (text.startsWith("/") && text !== "/start")) return;
     return {type:"private",uid,mid,sent,group,start:text === "/start"};
@@ -66,8 +75,7 @@ function normalize(u, env) {
   const pause = /^\/pause(?: ([1-9]\d{0,5}))?$/.exec(text);
   if (pause && Number(pause[1])>525600) return;
   const cmd = pause ? "/pause" : recovery ? "/recover" : text.startsWith("/") ? text : "";
-  if (cmd && (m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
-      m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot)) return;
+  if(cmd && indirect) return;
   if (thread !== 0 && !id(thread)) return;
   const migration=/^\/migrate(?: ([1-9]\d{0,15}))?$/.exec(text);
   if(migration) {
@@ -104,7 +112,7 @@ export async function webhook(request, env) {
   }
   if (url.pathname !== "/webhook") return reject(404);
   if (request.method !== "POST") return reject(405);
-  if (!configured(env)) return reject(503);
+  if (!configured(env,true)) return reject(503);
   if (!matches(request.headers.get("x-telegram-bot-api-secret-token"),env.WEBHOOK_SECRET)) return reject(403);
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") || "")) return reject(415);
   if (Number(request.headers.get("content-length")) > MAX_BODY) return reject(413);
@@ -124,8 +132,18 @@ export async function webhook(request, env) {
     u = JSON.parse(body + decoder.decode());
   } catch { return reject(400); }
   if (!Number.isSafeInteger(u?.update_id) || u.update_id < 0 || (u.message && u.callback_query)) return reject(400);
+  const text=typeof u.message?.text==="string" ? u.message.text.trim() : "";
+  const addressed=/^(\/[a-z]+)@([a-zA-Z0-9_]{5,32})(?= |$)/.exec(text);
+  if(addressed) u.message.text=addressed[1]+text.slice(addressed[0].length);
   const item = normalize(u, env);
+  if(item?.type!=="diagnose" && !validGroup(env.SUPERGROUP_ID)) return reject(503);
   if (!item) return ok();
+  if(addressed) item.recipient=addressed[2].toLowerCase();
+  if(item.type==="diagnose") {
+    const now=Date.now();
+    if(item.sent*1000>now+5000 || item.sent*1000<=now-60000) return ok();
+    item.target=destination(url,env);
+  }
   if(item.cmd==="/shutdown" || item.cmd==="/migrate") {
     item.target=destination(url,env);
     if(!item.target || url.search) return ok();
@@ -141,7 +159,8 @@ export async function webhook(request, env) {
     if(cache.ids.get(u.update_id)>now) return ok();
     // Only cache a *confirmed* empty DO bucket. Never cache access grants.
     // Private messages, answers and usage queries have independent refill times.
-    const bucket=item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
+    const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
+    if((item.type==="private" || item.type==="answer") && cache.buckets.get("mute:"+item.uid)>now) return ok();
     if(bucket && cache.buckets.get(bucket)>now) return ok();
     if(cache.until>now && !protectedCommand(item)) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
@@ -150,9 +169,10 @@ export async function webhook(request, env) {
     if(result.status===200) {
       if(protectedCommand(item)) cache.until=0;
       const wait=Number(result.headers.get("X-Bucket-Wait"));
-      if(bucket && wait>0 && wait<=60000 && now+wait>Date.now()) {
+      const muted=wait>60000 && (item.type==="private" || item.type==="answer");
+      if(bucket && wait>0 && wait<=(muted?600000:60000) && now+wait>Date.now()) {
         if(cache.buckets.size>=512) cache.buckets.delete(cache.buckets.keys().next().value);
-        cache.buckets.set(bucket,now+wait);
+        cache.buckets.set(muted?"mute:"+item.uid:bucket,now+wait);
       }
       if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
       cache.ids.set(u.update_id,Date.now()+60000);
@@ -214,7 +234,8 @@ export async function telegram(env, method, body) {
       return Number.isSafeInteger(seconds) && seconds>0 && seconds<=86400 ?
         {retry:seconds} : {unknown:true};
     }
-    return {rejected:true,missing: /(?:message thread|forum topic|thread|topic) (?:not found|deleted)/i.test(j.description || "")};
+    const issue=rejection(method,body,r.status,j);
+    return {rejected:true,issue,missing:issue==="E201"};
   } catch { return {unknown:true}; }
   finally { clearTimeout(timer); }
 }

@@ -2,9 +2,15 @@ name = "tpchatbot"
 main = "worker.js"
 compatibility_date = "2025-10-01"
 preview_urls = false
+# Preserve optional dashboard settings, including WEBHOOK_ORIGIN.
+keep_vars = true
+
+# UTC 19:17 (03:17 Beijing). One bounded local pass, no Telegram calls.
+[triggers]
+crons = ["17 19 * * *"]
 
 [vars]
-# For the confirmed Workers Free account only. Does not change account billing.
+# Enforce the conservative Free budget. Does not change account billing.
 FREE_PLAN_CONFIRMED = "yes"
 # See .env.example for secret names. Remove SETUP_SECRET after verifying installation.
 LEGACY_MODE = "fresh"

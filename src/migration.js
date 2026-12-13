@@ -1,3 +1,5 @@
+import {inspectBot} from "./diagnostics.js";
+import {describe} from "./issues.js";
 import {DAY, LIMITS} from "./store.js";
 
 const closed=()=>["Not found",404];
@@ -14,7 +16,7 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
   if(!plan || stop.id!==id || stop.phase!=="stopped" || stop.target!==target ||
      cfg.scope!==plan.from+":"+env.SUPERGROUP_ID+":fresh" ||
      db.scope!==newBot+":"+env.SUPERGROUP_ID+":fresh" || plan.from===newBot) return closed();
-  if(plan.to && String(plan.to)!==newBot) return ["新机器人 ID 与私聊确认的目标不符。",409];
+  if(plan.to && String(plan.to)!==newBot) return ["E109 新机器人 ID 与私聊确认的目标不符。",409];
   if(!env.ADMIN_IDS.split(",").includes(String(stop.uid))) return ["发起人已不在管理员名单内。",403];
   if(plan.started && (plan.started.bot!==newBot || plan.started.hook!==hook))
     return ["注册结果待核对，请使用原申请的新机器人和消息密钥重试。",409];
@@ -32,7 +34,7 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
        s.issued!==stop.issued || m.pending || db.due()!==undefined) return closed();
     if(db.run("SELECT 1 FROM used_setup_keys WHERE digest IN (?,?)",setup,hook)) return closed();
     const count=7; // identity, group, bot role, human role, hook check, register, verify
-    if(m.api+count>LIMITS.api || m.write>LIMITS.writes-64 || m.read>LIMITS.reads-128 ||
+    if(m.api+count>db.limits.api || m.write>LIMITS.writes-64 || m.read>LIMITS.reads-128 ||
        db.sql.databaseSize>=LIMITS.pressure) return ["用量或存储受限，暂不能更换。",503];
     for(let i=0;i<count;i++) if(!db.take("out",24,1000)) return busy();
     m.api+=count;
@@ -55,18 +57,9 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
   };
   bot.restoring=true;
   try {
-    const me=await call("getMe");
-    if(!me.ok || !me.result?.is_bot || me.result.id!==Number(newBot))
-      return ["无法核对新机器人的身份，请检查 BOT_TOKEN。",403];
-    const chat=await call("getChat",{chat_id:bot.group});
-    if(!chat.ok || chat.result?.id!==bot.group || chat.result.type!=="supergroup" || !chat.result.is_forum)
-      return ["请确认新机器人已加入原管理群，且该群已开启话题。",403];
-    const member=uid=>call("getChatMember",{chat_id:bot.group,user_id:uid});
-    const self=await member(me.result.id);
-    if(!self.ok || self.result?.user?.id!==me.result.id ||
-       self.result.status!=="administrator" || self.result.can_manage_topics!==true)
-      return ["请将新机器人设为管理员并授予管理话题权限。",403];
-    const admin=await member(stop.uid);
+    const issue=await inspectBot(bot,call);
+    if(issue) return [describe(issue),403];
+    const admin=await call("getChatMember",{chat_id:bot.group,user_id:stop.uid});
     if(!admin.ok || admin.result?.user?.id!==stop.uid ||
        !["creator","administrator"].includes(admin.result.status)) return ["无法确认发起人的管理员身份。",403];
     const current=await call("getWebhookInfo");
@@ -102,6 +95,9 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
       m.setup={key:setup,phase:"done",issued,day:Math.floor(at/DAY)};
       m.service={epoch:m.service.epoch,mid:m.service.mid,until:at,restoredAt:at,
         cutover:at,generation:(m.service.generation||0)+1};
+      delete m.botName;
+      delete m.menu;
+      delete m.diagnostic;
       delete m.shutdownRequest;
       return m.service;
     });

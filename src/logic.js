@@ -149,7 +149,7 @@ export class Logic {
         u.cooldown=this.now()+minutes*60000;
       } else text="答案错误，请重试。";
     }
-    if(!u.ban) this.db.push({type:"answerNotice",cb:x.cb,text});
+    if(!u.ban && (changed || !(u.cooldown>this.now()))) this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text});
     if(text==="验证通过") this.release(u);
     return changed;
   }

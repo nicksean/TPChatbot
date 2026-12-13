@@ -1,3 +1,5 @@
+import {preflight} from "./diagnostics.js";
+import {describe,scopeIssue,validAdmins,validGroup} from "./issues.js";
 import { migrate } from "./migration.js";
 import { LIMITS } from "./store.js";
 // Registration is a separate, authenticated operation. Never accept a destination
@@ -21,7 +23,7 @@ function reply(message, status) {
 export function destination(url, env) {
   if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
   if (env.WEBHOOK_ORIGIN) {
-    if (url.origin !== env.WEBHOOK_ORIGIN || !/^[a-z0-9.-]+$/.test(url.hostname)) return null;
+    if (url.origin !== env.WEBHOOK_ORIGIN.replace(/\/$/,"") || !/^[a-z0-9.-]+$/.test(url.hostname)) return null;
   } else if (!production.test(url.origin) || url.hostname.split(".")[0].includes("--")) {
     return null;
   }
@@ -57,7 +59,7 @@ button:disabled{opacity:.7;cursor:default}#result:empty{display:none}#result{pad
 </style></head><body><main>
 <header><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#006b60"/><path d="M7 9h22v15H17l-6 5v-5H7z" fill="white"/><path d="M12 14h12M12 19h8" stroke="#006b60" stroke-width="2"/></svg>TPChatbot</header>
 <section><h1>${newBot?"更换 TPChatbot 机器人":restore?"恢复 TPChatbot 服务":"一次性注册 Telegram Webhook"}</h1>
-<p>请核对下方地址属于你的正式 Worker。${newBot?"请核对新机器人 ID 为 "+newBot+"。更换将丢弃积压更新，保留封禁，隔离旧话题并要求重新验证。注册新机器人后不可通过旧恢复页回退。":restore?"恢复将重新注册 Webhook，丢弃停服期间的所有待处理更新，保留用户资料和话题映射。":"注册会替换此机器人的原有 Webhook，并保留待处理的更新。"}</p>
+<p>请核对下方地址属于你的正式 Worker。${newBot?"请核对新机器人 ID 为 "+newBot+"。更换将丢弃积压更新，保留封禁，隔离旧话题并要求重新验证。注册新机器人后不可通过旧恢复页回退。":restore?"恢复将重新注册 Webhook，丢弃停服期间的所有待处理更新，保留用户资料和话题映射。":"先核对机器人、管理群、话题权限和管理员名单。通过后会替换原 Webhook，保留待处理更新。"}</p>
 <label for="target">接收地址</label><code id="target">${target}</code>
 <label for="secret">${credential}</label>
 <input type="password" id="secret" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="粘贴${restore?credential:"部署时设置的 SETUP_SECRET"}">
@@ -162,14 +164,17 @@ export async function setup(request,url,env,ready) {
   if (!enabled(env) || locked.has(env)) return closed();
   if (request.method!=="GET" && request.method!=="POST") return reply("Method not allowed",405);
   const target=destination(url,env);
-  if (!target || url.search) return reply("请使用正式的 HTTPS Worker 地址，不要附加参数。",400);
-  if (!ready) return unavailable();
+  if (!target || url.search) return reply("请核对 WEBHOOK_ORIGIN 与当前正式 HTTPS 域名，移除查询参数，勿用预览地址。",400);
+  const configError=!validGroup(env.SUPERGROUP_ID)?"E101":!validAdmins(env.ADMIN_IDS)?"E107":"";
+  if (!ready && !configError) return unavailable();
   const post=request.method==="POST";
   if (!post && !allowPage(env)) return reply("访问频繁，请在 10 秒后刷新。",429);
   if (post && (request.headers.get("Origin")!==url.origin ||
       !await authorized(request,env.SETUP_SECRET,target) || !await emptyRequest(request))) {
     return reply("验证失败或页面已过期。请刷新后使用独立的安装密钥。",403);
   }
+  // Malformed settings are reported only after proof, without initializing storage.
+  if(configError) return post?reply(describe(configError)+" 未注册。",400):page(target);
   try {
     const stub=env.BOT.get(env.BOT.idFromName("singleton"));
     const headers={"Origin":url.origin};
@@ -187,7 +192,7 @@ const uncertain = () => reply("注册结果未确认，入口已锁定。请先�
 // Executed only in the existing singleton. Persist the claim before sending
 // anything to Telegram. A crash or ambiguous write must not release the claim.
 export async function register(bot,request) {
-  if(bot.db.service.offline) return closed();
+  if(bot.db.serviceCache?.offline) return closed();
   if(request.method!=="POST") return install(bot,request);
   if(bot.installing) return retry();
   bot.installing=true;
@@ -214,30 +219,40 @@ async function install(bot,request) {
   // POST always checks the current record inside the admission transaction.
   if (bot.installStatus?.key!==key || post) {
     const cfg=db.run("SELECT scope,usage FROM config WHERE id=1");
-    if (cfg.scope!==db.scope) return unavailable();
-    bot.installStatus={key,setup:JSON.parse(cfg.usage).setup,
+    const usage=JSON.parse(cfg.usage);
+    if(usage.service?.offline) return closed();
+    bot.installStatus={key,scope:cfg.scope,provisional:usage.provisional===true,setup:usage.setup,
       used:!!db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",key)};
   }
   if (bot.installStatus.used && bot.installStatus.setup?.key!==key) return closed();
   const denial=check(bot.installStatus);
   if (denial) return denial;
   if (!post) return new Response(null,{status:204});
+  const {scope,provisional}=bot.installStatus;
+  if(scope!==db.scope && !provisional) {
+    const code=scopeIssue(scope,db.scope);
+    const ids=code==="E102" ? " 当前配置 "+env.SUPERGROUP_ID+"，原绑定 "+scope.split(":")[1]+"。" : "";
+    return reply(describe(code)+ids+" 已停止注册。",409);
+  }
   const issued=Number(request.headers.get("X-Setup-Time"));
   const rejected=db.tx(m=>{
+    if(m.service?.offline || (scope!==db.scope && !m.provisional)) return closed();
     const denied=check(m);
     if (denied) return denied;
     // Strictly increasing signed page times consume all older proofs, even on rejection.
     if (issued<=(m.setup?.issued||0)) return reply("请刷新后重试。",403);
-    if (m.api+2>LIMITS.api) return unavailable();
+    // Four read-only checks plus registration and URL confirmation.
+    if(m.api+6>db.limits.api || m.write>LIMITS.writes-40 || m.read>LIMITS.reads-64) return unavailable();
+    for(let i=0;i<6;i++) if(!db.take("out",24,1000)) return retry();
     // Retain fingerprints across rotations so that rolling back secrets cannot reopen a used key.
     if (db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",key)) return closed();
     db.run("INSERT INTO used_setup_keys VALUES(?)",key);
-    m.api+=2; // Reserve both calls, including verification, even on partial failure.
+    m.api+=6;
     m.setup={phase:"claimed",key,issued,next:now+60000};
-  });
+  },false,scope,true);
   bot.installStatus=null;
   if (rejected) return rejected;
-  function finish(phase,delay=0) {
+  function finish(phase,delay=0,expected=db.scope) {
     db.tx(m=>{
       const s=m.setup;
       if (s.key!==key || s.issued!==issued || s.phase!=="claimed") throw Error("registration changed");
@@ -245,8 +260,30 @@ async function install(bot,request) {
       s.phase=phase;
       s.next=Math.max(s.next,bot.now()+delay);
       if (phase==="done") s.day=Math.floor(bot.now()/86400000);
-    });
+    },false,expected,true);
     bot.installStatus=null;
+  }
+  let delay=0,issue;
+  try {
+    issue=await preflight(bot,async(method,body)=>{
+      const r=await bot.api(env,method,body);
+      if(r.retry) delay=r.retry*1000;
+      return r;
+    });
+  } catch { issue="E209"; }
+  if(issue) {
+    finish("retry",delay,scope);
+    return reply(describe(issue)+" 安装检查未通过，未注册。请修正后至少等待 60 秒再刷新。",delay?429:502);
+  }
+  if(provisional) {
+    // A typo on a first visit must not bind an empty installation forever.
+    // Seal only a still-unused store, before the first external write.
+    db.tx(m=>{
+      if(!m.provisional || m.service?.offline || m.setup?.key!==key ||
+         m.setup.issued!==issued || m.setup.phase!=="claimed") throw Error("installation changed");
+      if(scope!==db.scope) db.run("UPDATE config SET scope=? WHERE id=1",db.scope);
+      delete m.provisional;
+    },false,scope,true);
   }
   const result=await bot.api(env,"setWebhook",{url:target,secret_token:env.WEBHOOK_SECRET,
     allowed_updates:["message","callback_query"],drop_pending_updates:false,max_connections:4});
@@ -257,9 +294,10 @@ async function install(bot,request) {
   }
   if (result.result!==true) return uncertain();
   const info=await bot.api(env,"getWebhookInfo",{});
-  if (!info.ok || info.result?.url!==target) return uncertain();
+  if (!info.ok || typeof info.result?.url!=="string") return uncertain();
+  if(info.result.url!==target) return reply(describe("E111")+" 注册结果未确认，入口已锁定。",502);
   finish("done");
-  return reply("注册成功，安装入口已关闭。请私聊机器人并测试话题回复。" + cleanupNotice,200);
+  return reply("机器人、管理群、话题权限及管理员名单检查通过。注册成功，安装入口已关闭。请私聊机器人并测试话题回复。" + cleanupNotice,200);
 }
 
 // The random path identifies one stop. The separately delivered code never
@@ -341,7 +379,7 @@ export async function restore(bot,request) {
     if(stop?.id!==offline.id || stop.migration?.started || stop.next>now) return closed();
     if(owner && db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",digest)) return closed();
     const count=owner?3:4;
-    if(m.api+count>LIMITS.api || m.write>LIMITS.writes-32 || m.read>LIMITS.reads-64) return unavailable();
+    if(m.api+count>db.limits.api || m.write>LIMITS.writes-32 || m.read>LIMITS.reads-64) return unavailable();
     for(let i=0;i<count;i++) if(!db.take("out",24,1000)) return retry();
     m.api+=count;
     stop.issued=issued;

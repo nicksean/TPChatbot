@@ -28,10 +28,10 @@
         "description": "开启话题的私密管理超级群 ID，以 -100 开头。机器人须有管理话题权限。"
       },
       "FREE_PLAN_CONFIRMED": {
-        "description": "此安装包专供 Workers Free 账户。保留预设值 yes，无需添加同名 Secret。"
+        "description": "保留 yes 启用保守预算。免费和付费账户上限相同，不会切换套餐。"
       },
       "LEGACY_MODE": {
-        "description": "全新安装保留 fresh。"
+        "description": "全新安装和换机保留 fresh。import 仅供已有 TOPIC_MAP 的旧版导入。"
       }
     }
   }

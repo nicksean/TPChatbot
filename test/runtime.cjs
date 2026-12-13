@@ -24,8 +24,9 @@ async function main() {
       calls.push([method,body]);
       if(method==="setWebhook") currentURL=body.url;
       if(method==="deleteWebhook") currentURL="";
-      const result=["setWebhook","deleteWebhook","answerCallbackQuery","closeForumTopic","reopenForumTopic"].includes(method)?true:
-        method==="getMe"?{id:777,is_bot:true}:
+      const result=["setMyCommands","setWebhook","deleteWebhook","answerCallbackQuery","closeForumTopic","reopenForumTopic"].includes(method)?true:
+        method==="getMe"?{id:url.pathname.startsWith("/bot777:")?777:555,is_bot:true,username:"DemoTestBot"}:
+        method==="getChatAdministrators"?[{user:{id:33,is_bot:false},status:"creator"}]:
         method==="getChat"?{id:-100123,type:"supergroup",is_forum:true}:
         method==="getChatMember"?{user:{id:body.user_id},status:"administrator",can_manage_topics:true}:
         method==="getWebhookInfo"?{url:currentURL}:
@@ -45,9 +46,9 @@ async function main() {
     const registered=await mf.dispatchFetch(origin+"/setup",{method:"POST",
       headers:{Origin:origin,"X-Setup-Time":time,"X-Setup-Proof":proof}});
     assert.equal(registered.status,200,await registered.text());
-    assert.deepEqual(calls.map(c=>c[0]),["setWebhook","getWebhookInfo"]);
-    assert.equal(calls[0][1].url,origin+"/webhook");
-    assert.equal(calls[0][1].secret_token,secret);
+    assert.deepEqual(calls.map(c=>c[0]),["getMe","getChat","getChatMember","getChatAdministrators","setWebhook","getWebhookInfo"]);
+    assert.equal(calls[4][1].url,origin+"/webhook");
+    assert.equal(calls[4][1].secret_token,secret);
     assert.equal((await mf.dispatchFetch(origin+"/")).status,404);
     assert.equal((await mf.dispatchFetch(origin+"/setup")).status,404);
     calls.length=0;
@@ -75,6 +76,7 @@ async function main() {
       message:{message_id:77,from:{id:555},chat}}})).status,200);
     for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessage");i++) await wait(50);
     assert.equal(calls.filter(c=>c[0]==="forwardMessage").length,1);
+    await wait(2050);
     for (const mid of [4,5]) {
       assert.equal((await send({update_id:mid,message:{message_id:mid,from:a,chat,photo:[{}],media_group_id:"9"}})).status,200);
     }
@@ -139,6 +141,7 @@ async function main() {
     assert.equal(currentURL,origin+"/webhook");
     assert.equal((await recover()).status,404);
     assert.equal(calls.filter(([m])=>m==="setWebhook").at(-1)[1].drop_pending_updates,true);
+    await wait(2050);
     assert.equal((await send({update_id:20,message:{message_id:20,from:a,chat,text:"again"}})).status,200);
     await waitFor(()=>calls.filter(([m])=>m==="forwardMessage").length===2);
     assert.equal(calls.filter(([m])=>m==="createForumTopic").length,1);
@@ -172,6 +175,7 @@ async function main() {
     assert.equal(currentURL,origin+"/webhook");
     assert.deepEqual(calls.slice(-7).map(c=>c[0]),["getMe","getChat","getChatMember","getChatMember",
       "getWebhookInfo","setWebhook","getWebhookInfo"]);
+    await wait(2050);
     const n=calls.length;
     assert.equal((await send(msg)).status,403);
     assert.equal((await send(msg,newSecret)).status,200);
@@ -179,6 +183,24 @@ async function main() {
     assert.equal(calls[n][0],"sendMessage");
     assert.ok(calls[n][1].reply_markup.inline_keyboard);
     console.log("PASS workerd: same SQLite DO across bot change, one-time registration, new quiz and old key rejected");
+    const adminPrivate=(mid,text)=>send({update_id:mid,message:{message_id:mid,date:Math.floor(Date.now()/1000),
+      chat:{id:33,type:"private"},from:{id:33},text}},newSecret);
+    assert.equal((await adminPrivate(40,"/help")).status,200);
+    await waitFor(()=>calls.some(([,b])=>b.chat_id===33 && b.text?.includes("管理员指令")));
+    assert.deepEqual(calls.filter(([m])=>m==="setMyCommands").map(([,b])=>b.scope.type),["chat","chat_member"]);
+    assert.equal((await adminPrivate(41,"/diagnose")).status,200);
+    await waitFor(()=>calls.some(([,b])=>b.chat_id===33 && b.text?.includes("Webhook 地址均已核对")));
+    const beforeBurst=calls.length;
+    const burst=mid=>send({update_id:mid,message:{message_id:mid,from:{id:41},chat:{id:41,type:"private"},text:"burst"}},newSecret);
+    await burst(50);
+    await waitFor(()=>calls.length>beforeBurst);
+    for(let mid=51;mid<=60;mid++) assert.equal((await burst(mid)).status,200);
+    assert.equal(calls.length,beforeBurst+1);
+    assert.equal((await mf.dispatchFetch(origin+"/maintenance",{method:"POST"})).status,404);
+    const worker=await mf.getWorker();
+    await worker.scheduled({cron:"17 19 * * *",scheduledTime:Date.now()});
+    assert.equal(calls.length,beforeBurst+1);
+    console.log("PASS workerd: scoped help, live diagnostics, silent burst handling, isolated Cron cleanup");
   } finally { await mf.dispose(); }
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

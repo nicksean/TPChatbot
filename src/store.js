@@ -1,14 +1,20 @@
+import {failureCode,scopeIssue} from "./issues.js";
 import {protectedCommand} from "./service.js";
 export const DAY = 86400000;
 export const LIMITS = Object.freeze({
   reads:3000000,writes:78000,ingress:0.76,updates:2000,api:8000,bytes:256*1024*1024,queue:256,
   reserve:60,pauseNotices:300,pressure:230*1024*1024
 });
-export function intakeLimit(m,size) {
+function cap(value,maximum) {
+  if(value===undefined) return maximum;
+  if(!/^[1-9]\d*$/.test(value) || Number(value)>maximum) throw Error("invalid daily budget");
+  return Number(value);
+}
+export function intakeLimit(m,size,limits=LIMITS) {
   if(m.write>=LIMITS.writes*LIMITS.ingress) return "SQL 写入";
   if(m.read>=LIMITS.reads*LIMITS.ingress) return "SQL 读取";
-  if(m.received>=LIMITS.updates) return "业务更新";
-  if(m.api>=LIMITS.api) return "Telegram API";
+  if(m.received>=limits.updates) return "业务更新";
+  if(m.api>=limits.api) return "Telegram API";
   if(size>LIMITS.bytes) return "存储";
   if((m.pending||0)>=LIMITS.queue) return "队列";
   return "";
@@ -24,6 +30,7 @@ const SKIP=Symbol("no maintenance due");
 export class Store {
   constructor(ctx,env,now) {
     this.ctx=ctx;
+    this.limits={updates:cap(env.DAILY_UPDATE_LIMIT,LIMITS.updates),api:cap(env.DAILY_API_LIMIT,LIMITS.api)};
     this.sql=ctx.storage.sql;
     this.now=now;
     this.outsideReads=0;
@@ -41,13 +48,22 @@ export class Store {
       "CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due) WHERE due IS NOT NULL",
       "CREATE INDEX IF NOT EXISTS tasks_old ON tasks(born) WHERE due IS NULL"
     ]) this.sql.exec(ddl);
-    this.sql.exec("INSERT OR IGNORE INTO config VALUES (1,?, '{}')",this.scope);
+    // Only a brand-new store can be provisional. The first ordinary
+    // transaction or approved installation seals its scope permanently.
+    this.sql.exec("INSERT OR IGNORE INTO config VALUES (1,?, ?)",this.scope,
+      env.SETUP_SECRET ? encode({provisional:true}) : "{}");
   }
 
   get service() {
     if(!this.serviceCache) {
       const cfg=this.run("SELECT scope,usage FROM config WHERE id=1");
-      if(cfg.scope!==this.scope) throw new Error("scope mismatch");
+      if(cfg.scope!==this.scope) {
+        if(!this.reportedScope) {
+          this.reportedScope=true;
+          console.warn("binding_error",scopeIssue(cfg.scope,this.scope));
+        }
+        throw new Error("scope mismatch");
+      }
       this.serviceCache=JSON.parse(cfg.usage).service||{};
     }
     return this.serviceCache;
@@ -69,8 +85,8 @@ export class Store {
 
   // One serialized SQL accounting record per bot. Allow a reserve for draining and GC.
   // These are local circuit breakers; only the provider enforces account-wide quotas.
-  // Only migrate() may supply an old scope verified against the pending plan.
-  tx(fn,ingress=false,expectedScope=this.scope) {
+  // Explicit scopes are limited to setup, migration and diagnostic accounting.
+  tx(fn,ingress=false,expectedScope=this.scope,preflight=false) {
     return this.ctx.storage.transactionSync(()=>{
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
@@ -84,11 +100,12 @@ export class Store {
       m.read+=extra;
       const ratio=ingress ? LIMITS.ingress : 1;
       if(m.write>=LIMITS.writes*ratio || m.read>=LIMITS.reads*ratio ||
-        (ingress && (m.received>=LIMITS.updates || m.api>=LIMITS.api))) throw new BudgetError(true);
+        (ingress && (m.received>=this.limits.updates || m.api>=this.limits.api))) throw new BudgetError(true);
       if(ingress && this.sql.databaseSize>LIMITS.bytes) throw new BudgetError();
       const before=m.read, beforeWrite=m.write;
       this.meter=m;
       try {
+        if(!preflight) delete m.provisional;
         const result=fn(m);
         // Read-only rejection or maintenance check. Carry reads to the next tx.
         if(m.write===beforeWrite && (result==="limited" || result===SKIP)) {
@@ -122,6 +139,43 @@ export class Store {
     return true;
   }
 
+  // One indexed rate row replaces the old private token bucket. The five
+  // distinct rejected messages are bounded even under sustained flooding.
+  quiet(uid,onWait) {
+    const row=this.run("SELECT value FROM rates WHERE id=?","flood:"+uid);
+    const remaining=(row && JSON.parse(row.value).until || 0)-this.now();
+    if(remaining>0) onWait?.(remaining);
+    return remaining>0;
+  }
+  allowPrivate(x,onWait) {
+    const id="flood:"+x.uid,now=this.now();
+    const row=this.run("SELECT value,stamp FROM rates WHERE id=?",id);
+    const v=row?JSON.parse(row.value):{hits:[],left:45};
+    if(v.until>now) { onWait?.(v.until-now); return false; }
+    // A rejected album should cost one strike, not ten.
+    if(v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update ||
+       (x.group && hit[3]===x.group && now-hit[2]<2000))) return false;
+    v.hits=v.hits.filter(hit=>now-hit[2]<10000);
+    const album=x.group && v.group===x.group && now-v.at<2000 && v.items<10;
+    v.left=row?Math.min(45,v.left+Math.max(0,now-row.stamp)*45/60000):45;
+    const accepted=v.left>=1 && (v.at===undefined || now-v.at>=2000 || album);
+    if(accepted) {
+      v.left--;
+      if(album) v.items++;
+      else { v.at=now; v.group=x.group||""; v.items=1; }
+    } else {
+      v.hits.push([x.mid,x.update,now,x.group||""]);
+      if(v.hits.length>=5) {
+        v.until=now+600000;
+        v.hits=[];
+        onWait?.(600000);
+      }
+    }
+    this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+      id,encode(v),now);
+    return accepted;
+  }
+
   admit(x,inline,onWait) {
     // Telegram may reuse update IDs and private message IDs on another bot.
     const prefix=this.service.generation ? this.service.generation+"|" : "";
@@ -133,6 +187,7 @@ export class Store {
     }
     const maintenance=protectedCommand(x);
     return this.tx(m=>{
+      if(x.recipient && x.recipient!==m.botName) return "limited";
       if(x.cmd==="/shutdown" || x.cmd==="/migrate") {
         const prompt=m.shutdownRequest;
         if(x.cb && (!prompt || (prompt.cmd||"/shutdown")!==x.cmd || prompt.uid!==x.uid || prompt.mid!==x.mid || prompt.nonce!==x.nonce ||
@@ -140,12 +195,15 @@ export class Store {
         if(!x.cb && (x.mid<=(m.shutdownMid||0) || x.mid<=(m.service?.mid||0))) return "limited";
       }
       if((m.pending||0)>=LIMITS.queue+(maintenance?8:0)) throw new BudgetError();
-      if(m.api>=LIMITS.api) throw new BudgetError(true);
-      const limited=maintenance && intakeLimit(m,this.sql.databaseSize);
+      if(m.api>=this.limits.api) throw new BudgetError(true);
+      const limited=maintenance && intakeLimit(m,this.sql.databaseSize,this.limits);
       if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
       if(maintenance) {
         if(!this.take("maintenance:"+x.uid,12,60000)) return "limited";
-      } else if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
+      } else if(x.type==="private") {
+        if(!this.allowPrivate(x,onWait)) return "limited";
+      } else if((x.type==="answer" && this.quiet(x.uid,onWait)) ||
+          !this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
       // Normal traffic cannot spend the reserve. Charge an eligible command
       // only once, after deduplication, in the same commit as its queue row.
       if(limited || !this.take("global",120,60000)) {
@@ -189,14 +247,15 @@ export class Store {
   next() {
     return this.run("SELECT * FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1");
   }
-  finish(row, failure="") {
+  finish(row, failure="",issue) {
     this.meter.pending--;
     if(failure) {
       // Retain only delivery references, never the callback, question or message body.
       const {type,uid,ids,mid,thread,update,ticket}=failure==="invalid" ? {} : JSON.parse(row.data);
+      const code=failureCode(failure,issue),generation=this.meter.service?.generation;
       this.run("UPDATE tasks SET due=NULL,phase=?,data=? WHERE id=?",failure,
-        encode({type,uid,ids,mid,thread,update,ticket}),row.id);
-      console.warn("delivery_"+failure, row.id);
+        encode({type,uid,ids,mid,thread,update,ticket,code,generation}),row.id);
+      console.warn("delivery_"+failure,row.id,code);
     } else this.run("DELETE FROM tasks WHERE id=?",row.id);
   }
   defer(row,ms,attempt=true) {
