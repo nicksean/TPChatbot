@@ -1,4 +1,4 @@
-import { control } from "./service.js";
+import { protectedCommand } from "./service.js";
 import { setup } from "./setup.js";
 
 // Best effort only, scoped to one environment. The DO remains authoritative.
@@ -109,7 +109,7 @@ export async function webhook(request, env) {
   try {
     let cache=recent.get(env);
     if(!cache) {
-      cache={ids:new Map(),buckets:new Map(),paused:new Map(),until:0};
+      cache={ids:new Map(),buckets:new Map(),until:0};
       recent.set(env,cache);
     }
     const now=Date.now();
@@ -118,21 +118,12 @@ export async function webhook(request, env) {
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
     if(bucket && cache.buckets.get(bucket)>now) return ok();
-    if(item.type!=="admin" && cache.paused.get(item.uid)>now) return ok();
-    if(cache.until>now && !control(item)) return reject(503);
+    if(cache.until>now && !protectedCommand(item)) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
     const result=await stub.fetch("https://internal/accept", {method:"POST",
       body:JSON.stringify({...item, update:u.update_id})});
     if(result.status===200) {
-      if(item.cmd==="/pause" || item.cmd==="/resume") {
-        cache.paused.clear();
-        cache.until=0;
-      }
-      const ttl=Number(result.headers.get("X-Pause-Wait"));
-      if(item.type!=="admin" && ttl>0 && ttl<=3000) {
-        if(cache.paused.size>=512) cache.paused.delete(cache.paused.keys().next().value);
-        cache.paused.set(item.uid,now+ttl);
-      }
+      if(protectedCommand(item)) cache.until=0;
       const wait=Number(result.headers.get("X-Bucket-Wait"));
       if(bucket && wait>0 && wait<=60000 && now+wait>Date.now()) {
         if(cache.buckets.size>=512) cache.buckets.delete(cache.buckets.keys().next().value);
@@ -140,12 +131,12 @@ export async function webhook(request, env) {
       }
       if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
       cache.ids.set(u.update_id,Date.now()+60000);
-      if(ttl>0 && result.headers.get("content-type")?.includes("application/json"))
+      if(item.type!=="admin" && result.headers.get("content-type")?.includes("application/json"))
         return new Response(result.body,{headers:{"content-type":"application/json"}});
       return ok();
     } else if(result.status===503) {
       const seconds=Number(result.headers.get("Retry-After"));
-      if(seconds>0) cache.until=Date.now()+Math.min(60,seconds)*1000;
+      if(!protectedCommand(item) && seconds>0) cache.until=Date.now()+Math.min(60,seconds)*1000;
     }
     return result;
   } catch { return reject(503); }

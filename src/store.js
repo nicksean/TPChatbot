@@ -1,9 +1,18 @@
-import {control} from "./service.js";
+import {protectedCommand} from "./service.js";
 export const DAY = 86400000;
 export const LIMITS = Object.freeze({
   reads:3000000,writes:78000,ingress:0.76,updates:2000,api:8000,bytes:256*1024*1024,queue:256,
-  controls:50,resumes:10,pauseNotices:300
+  reserve:60,pauseNotices:300,pressure:230*1024*1024
 });
+export function intakeLimit(m,size) {
+  if(m.write>=LIMITS.writes*LIMITS.ingress) return "SQL 写入";
+  if(m.read>=LIMITS.reads*LIMITS.ingress) return "SQL 读取";
+  if(m.received>=LIMITS.updates) return "业务更新";
+  if(m.api>=LIMITS.api) return "Telegram API";
+  if(size>LIMITS.bytes) return "存储";
+  if((m.pending||0)>=LIMITS.queue) return "队列";
+  return "";
+}
 export class BudgetError extends Error {
   constructor(daily=false) { super("budget"); this.daily=daily; }
 }
@@ -65,7 +74,11 @@ export class Store {
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==this.scope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
-      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,controls:0,resumes:0,pauseNotices:0});
+      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0});
+      // Count earlier control admissions once when upgrading during a UTC day.
+      m.reserved??=(m.controls||0)+(m.resumes||0);
+      delete m.controls;
+      delete m.resumes;
       const extra=this.outsideReads;
       m.read+=extra;
       const ratio=ingress ? LIMITS.ingress : 1;
@@ -114,22 +127,22 @@ export class Store {
       if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
       return "duplicate";
     }
-    const maintenance=control(x);
+    const maintenance=protectedCommand(x);
     return this.tx(m=>{
-      // Reserve a small, separately throttled lane even during ingress overload.
+      if((m.pending||0)>=LIMITS.queue+(maintenance?8:0)) throw new BudgetError();
+      if(m.api>=LIMITS.api) throw new BudgetError(true);
+      const limited=maintenance && intakeLimit(m,this.sql.databaseSize);
+      if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
       if(maintenance) {
-        if((m.pending||0)>=LIMITS.queue+8 || m.api>=LIMITS.api || this.sql.databaseSize>LIMITS.bytes)
-          throw new BudgetError();
-        const key=x.cmd==="/resume" && (m.resumes||0)<LIMITS.resumes ? "resumes" : "controls";
-        if((m[key]||0)>=LIMITS[key] || !this.take(key+":"+x.uid,10,60000)) return "limited";
-        m[key]=(m[key]||0)+1;
-      } else {
-        if((m.pending||0)>=LIMITS.queue) throw new BudgetError();
-        if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
-        if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,x.cmd==="/usage"?null:onWait)) return "limited";
-        if(!this.take("global",120,60000)) throw new BudgetError();
-        m.received++;
-      }
+        if(!this.take("maintenance:"+x.uid,12,60000)) return "limited";
+      } else if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
+      // Normal traffic cannot spend the reserve. Charge an eligible command
+      // only once, after deduplication, in the same commit as its queue row.
+      if(limited || !this.take("global",120,60000)) {
+        if(!maintenance) throw new BudgetError();
+        if(m.reserved>=LIMITS.reserve) throw new BudgetError(true);
+        m.reserved++;
+      } else m.received++;
       this.run("INSERT INTO seen VALUES(?,?,?)",x.update,sig,this.now());
       // Only handle synchronous work here, never jump over an older job.
       if(!m.pending && inline && inline(x)) {
@@ -155,7 +168,7 @@ export class Store {
     if(m.service?.epoch) data={...data,serviceEpoch:m.service.epoch};
     m.pending=(m.pending||0)+1;
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
-    const now=this.now(), due=control(data) ? 0 : now+delay;
+    const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
     this.run("INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)",
       due,now,encode(data));
   }
@@ -224,35 +237,49 @@ export class Store {
     this.run("INSERT INTO users VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET thread=excluded.thread,data=excluded.data",
       u.uid,u.thread||null,encode(u));
   }
-  collect() {
-    const now=this.now();
+  collect(manual=false) {
+    const now=this.now(), pressure=this.sql.databaseSize>=LIMITS.pressure;
     let next;
     this.tx(m=>{
-      if(m.nextGc>now) { next=m.nextGc; return SKIP; }
-      // Sweep a bounded primary-key range. Keep mapped, banned and trusted
-      // identities, and never erase data that legacy import would recreate.
-      if (this.scope.endsWith(":fresh") && (!m.sweepAt || now-m.sweepAt>=3600000)) {
-        const cursor=this.sql.exec("SELECT uid,data FROM users WHERE uid>? ORDER BY uid LIMIT 24",m.sweep||0);
+      const urgent=pressure && (!m.pressureAt || now>=m.pressureAt);
+      if(!manual && !urgent && m.nextGc>now) { next=m.nextGc; return SKIP; }
+      // Leave headroom for drain, diagnostics and a bounded batch of index writes.
+      if(m.write>LIMITS.writes-600 || m.read>LIMITS.reads-2000) {
+        next=now+300000;
+        return SKIP;
+      }
+      let scanned=0, removed=0;
+      if(this.scope.endsWith(":fresh") && (manual || urgent || !m.sweepAt || now>=m.sweepAt)) {
+        // The existing UNIQUE(thread) index also orders NULL entries by rowid (uid).
+        const batch=pressure ? 96 : 48;
+        const cursor=this.sql.exec("SELECT uid,data FROM users WHERE thread IS NULL AND uid>? ORDER BY uid LIMIT ?",m.sweep||0,batch);
         const rows=cursor.toArray();
         m.read+=cursor.rowsRead;
         for(const row of rows) {
+          scanned++;
+          m.sweep=row.uid;
           let u;
           try { u=JSON.parse(row.data); } catch { continue; }
-          if(!u || u.uid!==row.uid) continue;
+          if(!u || u.uid!==row.uid || u.thread || u.ban || u.closed || u.creating ||
+             u.verified==="trusted" || u.verified>now || u.blockedUntil>now ||
+             u.cooldown>now || u.challenge?.until>now) continue;
           if(!u.lastActive) { u.lastActive=now; this.save(u); continue; }
-          if(u.lastActive>now-30*DAY || u.thread || u.ban || u.closed || u.creating ||
-              u.verified==="trusted" || u.verified>now || u.blockedUntil>now) continue;
+          if(!Number.isSafeInteger(u.lastActive) || u.lastActive>now-30*DAY) continue;
           this.run("DELETE FROM users WHERE uid=? AND thread IS NULL",row.uid);
+          if(++removed===24) break;
         }
-        m.sweep=rows.length===24?rows.at(-1).uid:0;
-        m.sweepAt=now;
+        if(scanned===rows.length && rows.length<batch) m.sweep=0;
+        m.sweepAt=now+(m.sweep || pressure ? 300000 : 3600000);
+        m.gcStats={at:now,scanned,removed};
       }
       const writes=m.write;
       this.run("DELETE FROM seen WHERE update_id IN (SELECT update_id FROM seen WHERE stamp<? ORDER BY stamp LIMIT 24)",now-2*DAY);
       this.run("DELETE FROM rates WHERE rowid IN (SELECT rowid FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24)",now-DAY);
       this.run("DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE due IS NULL AND born<? ORDER BY born LIMIT 16)",now-7*DAY);
-      // Keep bounded indexed deletes. Revisit backlog sooner. No maintenance alarm.
-      next=m.nextGc=now+(m.write-writes>=16?60000:300000);
+      // No alarm loop. Back off when cleanup has no effect even after restart.
+      const progress=removed>0 || m.write>writes;
+      if(pressure) m.pressureAt=now+(progress?60000:900000);
+      next=m.nextGc=pressure ? m.pressureAt : now+(m.write-writes>=16?60000:300000);
     });
     return next;
   }

@@ -112,7 +112,12 @@ export class Logic {
     if(!trusted(u,now) && !u.challenge && u.pending.length) expire(u);
     if(!x.start) {
       if(u.pending.length>=(trusted(u,now)?10:5)) {
-        if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，请稍后重发。");
+        if(x.group && !trusted(u,now)) {
+          if(db.take("albumFull:"+u.uid,1,60000)) {
+            const kept=u.pending.filter(item=>item.group===x.group).length;
+            this.notify(u.uid,"验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。");
+          }
+        } else if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，请稍后重发。");
         return;
       }
       u.pending.push({mid:x.mid,group:x.group});
@@ -219,12 +224,26 @@ export class Logic {
         u.verified="trusted"; u.cooldown=0; delete u.strikes; break;
       case "/close":
       case "/open":
-        u.closed=x.cmd==="/close";
-        db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,closed:u.closed});
-        break;
+        // Block both directions until Telegram confirms the requested state.
+        u.closed=true;
+        db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,closed:x.cmd==="/close"});
+        return;
       default: throw new Error("command");
     }
     this.notify(this.group,"本地状态已更新 "+x.cmd,u.thread);
+  }
+
+  topicResult(x,confirmed) {
+    const db=this.db,u=db.user(x.uid);
+    if(!u || u.epoch!==x.epoch || u.thread!==x.thread || db.lookup(x.thread)!==u.uid) return;
+    u.closed=!confirmed || x.closed;
+    db.save(u);
+    const action=x.closed?"关闭":"开启";
+    // General remains reachable even if Telegram has closed the topic.
+    const text="话题 "+x.thread+" · "+(confirmed ?
+      "Telegram 已确认"+action+"，本地会话已"+action+"。" :
+      "Telegram 未确认"+action+"，本地转发保持关闭。请核对话题状态与权限。");
+    db.push({type:"notice",chat:this.group,text,topicUid:x.uid,topicId:x.thread,epoch:x.epoch});
   }
 
   lost(u) {

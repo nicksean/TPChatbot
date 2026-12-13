@@ -20,7 +20,7 @@ async function main() {
       assert.equal(url.origin,"https://api.telegram.org");
       const method=url.pathname.split("/").pop();
       calls.push([method,await req.json()]);
-      const result=method==="setWebhook"?true:
+      const result=["setWebhook","closeForumTopic","reopenForumTopic"].includes(method)?true:
         method==="getChatMember"?{user:{id:33},status:"administrator"}:
         method==="getWebhookInfo"?{url:origin+"/webhook"}:
         method==="forwardMessages"?[{message_id:81},{message_id:82}]:
@@ -96,6 +96,16 @@ async function main() {
     assert.equal((await stopped.json()).method,"sendMessage");
     await control(14,"/status",/已暂停/);
     await control(15,"/resume",/已开启/);
+    for(const [mid,text,api] of [[16,"/close","closeForumTopic"],[17,"/open","reopenForumTopic"]]) {
+      const before=calls.length;
+      assert.equal((await send({update_id:mid,message:{message_id:mid,chat:{id:-100123,type:"supergroup"},
+        from:{id:33},text,message_thread_id:32}})).status,200);
+      for(let i=0;i<100&&calls.length<before+4;i++) await wait(50);
+      assert.deepEqual(calls.slice(before).map(([m])=>m),["getChatMember","getChatMember",api,"sendMessage"]);
+      assert.match(calls.at(-1)[1].text,/已确认/);
+      assert.equal(calls.at(-1)[1].message_thread_id,undefined);
+    }
+    console.log("PASS workerd: authenticated topic close and reopen with Telegram confirmation");
     console.log("PASS workerd: timed pause, webhook notice, status, resume");
     console.log("PASS workerd + SQLite DO: webhook, duplicate, quiz, callback, topic, pending forward, album alarm");
   } finally { await mf.dispose(); }

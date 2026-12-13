@@ -1,4 +1,8 @@
 export const control = x => x.type==="admin" && ["/pause","/resume","/status"].includes(x.cmd);
+// Only these commands can draw from the common reserve. Never grant it to
+// replies, trust changes, unbans or topic reopens.
+export const protectedCommand = x => x.type==="admin" &&
+  (control(x) || ["/ban","/close","/usage","/cleanup","/recover"].includes(x.cmd));
 export const paused = (state,now) => state.until===-1 || state.until>now;
 
 export function business(x) {
@@ -14,7 +18,7 @@ export function changeService(db,x,now) {
   const next={...old,mid:x.mid};
   if(x.cmd==="/pause") {
     next.epoch=(old.epoch||0)+1;
-    next.until=x.minutes ? now+x.minutes*60000 : -1;
+    next.until=x.minutes ? Math.ceil(now/1000)*1000+x.minutes*60000 : -1;
   } else if(paused(old,now)) next.until=now;
   db.tx(m=>{ m.service=next; });
   db.serviceCache=next;
@@ -25,6 +29,7 @@ export function report(state,now) {
   if(!paused(state,now)) return "机器人服务已开启。发送 /pause 可暂停。";
   if(state.until===-1) return "机器人已暂停服务（无限期）。发送 /resume 恢复。";
   const end=new Date(state.until+8*3600000).toISOString().slice(0,19).replace("T"," ");
-  return "机器人已暂停服务，剩余约 "+Math.ceil((state.until-now)/60000)+
+  const seconds=Math.floor((state.until-now)/1000);
+  return "机器人已暂停服务，剩余约 "+Math.max(1,Math.ceil(seconds/60))+
     " 分钟。北京时间 "+end+" 自动恢复，发送 /resume 可提前恢复。";
 }

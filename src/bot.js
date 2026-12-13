@@ -1,6 +1,6 @@
-import {business,control,paused,changeService,report} from "./service.js";
+import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
 import {telegram} from "./edge.js";
-import {Store, BudgetError, QueueFull, InvalidUser, DAY, LIMITS} from "./store.js";
+import {Store, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
 import {Logic} from "./logic.js";
 export {webhook} from "./edge.js";
 
@@ -15,6 +15,7 @@ export class Engine extends Logic {
     this.now=now;
     this.api=api;
     this.db=new Store(ctx,env,now);
+    this.noticeUntil=new Map();
   }
   // Serialize alarm changes. Always read the head after awaiting storage so
   // a concurrent admission cannot be stranded by a stale "queue empty" decision.
@@ -50,14 +51,13 @@ export class Engine extends Logic {
     const seconds=Math.max(1,Math.ceil((this.busyUntil-this.now())/1000));
     return new Response(null,{status:503,headers:{"Retry-After":String(seconds)}});
   }
-  pauseResponse(x,state,now) {
+  pauseResponse(x,now,boundary=false) {
     if(x.type==="admin") return response(200);
-    const ttl=state.until===-1 ? 3000 : Math.min(3000,state.until-now);
-    const headers={"X-Pause-Wait":String(ttl)};
-    const silent=()=>new Response(null,{headers});
-    // Answer once via the webhook itself. Never enqueue a notification or
-    // retain the original update during maintenance.
-    if(this.busyUntil>now || this.quietUntil>now) return silent();
+    const silent=()=>response(200);
+    // Only suppress duplicate notices here, after checking the authoritative
+    // service state. A different isolate may have already resumed the bot.
+    const key=(boundary?"resume:":"pause:")+x.uid;
+    if(this.busyUntil>now || this.quietUntil>now || this.noticeUntil.get(key)>now) return silent();
     const db=this.db;
     try {
       const result=db.tx(m=>{
@@ -67,32 +67,46 @@ export class Engine extends Logic {
         }
         const u=db.user(x.uid);
         if(u?.ban || (!u && this.env.LEGACY_MODE==="import") ||
-           !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take("pause:"+x.uid,1,60000)) return "limited";
+           !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
         m.pauseNotices=(m.pauseNotices||0)+1;
         m.api++;
         return "notify";
       },true);
+      if(this.noticeUntil.size>=512) this.noticeUntil.delete(this.noticeUntil.keys().next().value);
+      this.noticeUntil.set(key,now+(result==="notify"?60000:3000));
       if(result!=="notify") return silent();
     } catch(e) {
       if(e instanceof BudgetError) this.quietUntil=e.daily ? this.tomorrow() : now+5000;
       else if(!(e instanceof InvalidUser)) throw e;
       return silent();
     }
-    const text="机器人暂时停止服务，请稍后再试。暂停期间的消息不会转发，请恢复后重发。";
+    const text=boundary ? "服务刚恢复，本条未转发，请稍后重发。" : "机器人暂时停止服务，请稍后再试。暂停期间的消息不会转发，请恢复后重发。";
     return Response.json(x.type==="answer" ?
       {method:"answerCallbackQuery",callback_query_id:x.cb,text} :
-      {method:"sendMessage",chat_id:x.uid,text},{headers});
+      {method:"sendMessage",chat_id:x.uid,text});
   }
   async accept(x) {
     try {
       const now=this.now();
       if(business(x)) {
         const state=this.db.service;
-        if(paused(state,now)) return this.pauseResponse(x,state,now);
+        if(paused(state,now)) return this.pauseResponse(x,now);
         // Telegram can deliver old updates after a manual or timed resume.
-        if(x.sent && x.sent*1000<state.until) return response(200);
+        if(x.sent && x.sent*1000<state.until) {
+          if((x.sent+1)*1000<=state.until) return response(200);
+          // Telegram timestamps only identify the second. Never replay an
+          // ambiguous update, and recheck the admin before a group notice.
+          if(x.type!=="admin") return this.pauseResponse(x,now,true);
+          x={...x,boundary:true};
+        }
       }
-      if(this.busyUntil>now && !control(x)) return this.busy();
+      const maintenance=protectedCommand(x);
+      if(this.busyUntil>now && !maintenance) return this.busy();
+      // An empty queue has no alarm. Let incoming traffic drive a bounded
+      // sweep before admission rejects it, even if the last sweep was normal.
+      if(!maintenance && !(this.pressureCheck>now) && this.db.sql.databaseSize>=LIMITS.pressure) {
+        this.pressureCheck=this.gc=this.db.collect();
+      }
       let wait=0;
       const status=this.db.admit(x,item=>{
         try { return this.inlinePrivate(item); }
@@ -124,6 +138,7 @@ export class Engine extends Logic {
       return accepted();
     } catch(e) {
       if(!(e instanceof BudgetError)) return response(503);
+      if(protectedCommand(x)) return response(503);
       this.busyUntil=e.daily ? this.tomorrow() : this.now()+5000;
       return this.busy();
     }
@@ -142,7 +157,9 @@ export class Engine extends Logic {
     // Alarm handlers have no pending watchdog on entry. Install one before I/O.
     if(!covered) await this.schedule("cover");
     try {
-      if(!this.gc || start>=this.gc) this.gc=db.collect();
+      // Priority commands (due=0) must remain available if optional GC fails.
+      // /cleanup runs a single explicit batch only after the live role check.
+      if(row.due!==0 && (!this.gc || start>=this.gc)) this.gc=db.collect();
       for(let i=0;i<16 && this.now()-start<12000;i++) {
         if(i) row=db.next();
         if(!row || row.due>this.now()) break;
@@ -240,13 +257,18 @@ export class Engine extends Logic {
     }
     if(control(x) || (x.type==="admin" && x.cmd==="/usage")) {
       const now=this.now();
-      let text=control(x) ? report(changeService(db,x,now),now) : this.usage();
-      if(control(x) && this.busyUntil>now && !paused(db.service,now))
-        text+="\n当前仍受用量或存储限制，普通消息暂缓接收。";
+      const text=x.cmd==="/usage" ? this.usage() : this.status(changeService(db,x,now),now);
       const result=await this.call("sendMessage",{chat_id:this.group,text},row);
       if(result.retry) return retry(result.retry);
       if(!result.ok) return fail(result.unknown?"unknown":"failed");
       return db.tx(()=>db.finish(row));
+    }
+    if(x.type==="admin" && x.boundary) {
+      return db.tx(()=>{
+        db.finish(row);
+        if(db.take("boundary:"+x.uid,1,60000))
+          this.notify(this.group,"服务刚恢复，本条回复未转发，请稍后重发。",x.thread);
+      });
     }
     if(x.type==="admin" && x.cmd==="/cleanup") return this.cleanup(row,x);
     if(x.type==="admin" && x.cmd==="/recover") return this.recover(row,x);
@@ -273,7 +295,13 @@ export class Engine extends Logic {
       });
       return;
     }
-    // Callback acknowledgements, deletions and group notices need no user lookup.
+    // A retried confirmation must not contradict a newer moderation action.
+    if(x.type==="notice" && x.topicUid) {
+      const current=db.user(x.topicUid);
+      if(!current || current.thread!==x.topicId || current.epoch!==x.epoch)
+        return db.tx(()=>db.finish(row));
+    }
+    // Other group notices and callback acknowledgements need no user lookup.
     const uid=x.type==="notice" ? x.chat : x.uid;
     const u=uid>0 && !["answerNotice","answered"].includes(x.type) ? db.user(uid) : undefined;
     if(x.type==="flush") {
@@ -300,6 +328,11 @@ export class Engine extends Logic {
         return;
       }
       const r=result.result;
+      if(x.type==="topic") {
+        if(r!==true) return this.fail(row,x,"unknown");
+        db.finish(row);
+        return this.topicResult(x,true);
+      }
       if(x.type==="quiz") {
         if(!Number.isSafeInteger(r?.message_id) || r.message_id<=0) return this.fail(row,x,"unknown");
         u.challenge.mid=r.message_id;
@@ -333,6 +366,29 @@ export class Engine extends Logic {
     });
   }
 
+  status(state,now) {
+    const db=this.db, size=db.sql.databaseSize;
+    const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
+    const pending=Math.max(0,(m.pending||0)-1);
+    const reason=intakeLimit({...m,read:m.read+db.outsideReads,pending},size);
+    const causes=[];
+    if(paused(state,now)) causes.push("管理员暂停");
+    if(reason) causes.push(reason);
+    if(size>LIMITS.bytes && reason!=="存储") causes.push("存储");
+    const global=m.buckets?.global;
+    if(global && global.value+Math.max(0,now-global.stamp)*120/60000<1)
+      causes.push("全局限流");
+    if(!causes.length && this.busyUntil>now) causes.push("暂时限流或存储退避");
+    const lines=[report(state,now),
+      "实际接收 · "+(causes.length?"暂停（"+causes.join("、")+"）":"可接收"),
+      "业务更新 "+m.received+" / "+LIMITS.updates+"，管理预留 "+m.reserved+" / "+LIMITS.reserve,
+      "待处理 "+pending+"，存储 "+(size/1048576).toFixed(2)+" / "+LIMITS.bytes/1048576+" MiB"];
+    if(reason && reason!=="队列" && reason!=="存储")
+      lines.push("每日额度于北京时间 08:00 重置。");
+    if(size>=LIMITS.pressure) lines.push("存储压力较高。用 /cleanup 清理。若无改善请检查 Cloudflare 存储用量。");
+    return lines.join("\n");
+  }
+
   usage() {
     const db=this.db;
     const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
@@ -342,9 +398,9 @@ export class Engine extends Logic {
     return [
       "TPChatbot 用量 · "+date+" UTC",
       "业务更新 "+(today?m.received:0)+" / "+LIMITS.updates,
-      "暂停与状态指令 "+(today?m.controls||0:0)+" / "+LIMITS.controls+
-        "，恢复专用 "+(today?m.resumes||0:0)+" / "+LIMITS.resumes,
-      "暂停提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,
+      "管理指令共用预留 "+(today?m.reserved||0:0)+" / "+LIMITS.reserve,
+      "最近用户清理 · 扫描 "+(m.gcStats?.scanned||0)+"，移除 "+(m.gcStats?.removed||0),
+      "停服和恢复提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,
       "Telegram API 预算已用 "+(today?m.api:0)+" / "+LIMITS.api,
       "SQL 估算读取 "+(today?m.read+db.outsideReads:0)+" / "+LIMITS.reads+" 行",
       "SQL 估算写入 "+(today?m.write:0)+" / "+LIMITS.writes+" 行",
@@ -356,6 +412,7 @@ export class Engine extends Logic {
   }
 
   releaseClaim(x) {
+    if(x.type==="topic") return this.topicResult(x,false);
     const db=this.db;
     if(!["create","quiz","flush"].includes(x.type)) return;
     const u=db.user(x.uid);
@@ -410,10 +467,32 @@ export class Engine extends Logic {
     });
   }
 
-  // A bounded maintenance command. One indexed row per invocation, with a cursor.
+  // At high storage pressure reclaim expired records instead of probing a topic.
   // No test messages or automatic deletion on ambiguous Telegram errors.
   async cleanup(row,x) {
     const db=this.db;
+    if(db.sql.databaseSize>=LIMITS.pressure) {
+      const started=this.now();
+      try {
+        this.pressureCheck=this.gc=db.collect(true);
+      } catch(e) {
+        if(e instanceof BudgetError) throw e;
+        return db.tx(()=>{
+          db.finish(row);
+          this.notify(this.group,"清理失败，存储状态未确认。请检查 Cloudflare 存储和错误记录。",x.thread||undefined);
+        });
+      }
+      const stats=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage).gcStats;
+      const size=db.sql.databaseSize;
+      if(size<=LIMITS.bytes && this.busyUntil<=this.now()+5000) this.busyUntil=0;
+      return db.tx(()=>{
+        db.finish(row);
+        const detail=stats?.at>=started ? "扫描 "+stats.scanned+" 条，移除 "+stats.removed+" 条。" :
+          "已检查清理预算。";
+        this.notify(this.group,"清理检查完成。"+detail+"存储 "+(size/1048576).toFixed(2)+" MiB。"+
+          (size>LIMITS.bytes?"仍超限，请核对 Cloudflare 存储用量，勿连续重试。":"存储未超限。"),x.thread||undefined);
+      });
+    }
     const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
     const target=db.run("SELECT uid,thread FROM users WHERE uid>? ORDER BY uid LIMIT 1",m.cursor||0);
     let probe;

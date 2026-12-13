@@ -38,6 +38,7 @@ function rig(legacy=false) {
     if(special) return special;
     if(method==="getChatMember") return {ok:true,result:{user:{id:body.user_id},
       status:roles.has(body.user_id)?"administrator":"member"}};
+    if(["closeForumTopic","reopenForumTopic"].includes(method)) return {ok:true,result:true};
     if(method==="createForumTopic") return {ok:true,result:{message_thread_id:++topic}};
     const one=()=>({message_id:++fixture,chat:{id:body.chat_id},message_thread_id:body.message_thread_id});
     return {ok:true,result:body.message_ids?body.message_ids.map(one):one()};
@@ -255,7 +256,7 @@ test("GC respects dedup horizon; shared API and read budgets pause new work",asy
   h.advance(DAY);h.db.tx(m=>m.api=8000);
   assert.equal(await h.request(h.pm(11,3)),503);
 });
-test("a full queue rejects new work and an excessive fan-out does not jam the head",async()=>{
+test("a full queue rejects new work but close and its confirmation reuse one available slot",async()=>{
   const h=rig();h.seed(11,81);
   h.db.tx(()=>{
     h.db.push({type:"admin",uid:33,thread:81,cmd:"/close",mid:99});
@@ -263,8 +264,22 @@ test("a full queue rejects new work and an excessive fan-out does not jam the he
   });
   assert.equal(await h.request(h.pm(11,1)),503);
   await h.pump();
+  assert.deepEqual(h.failures(),[]);
+  assert.equal(h.db.user(11).closed,true);
+  assert.equal(h.count("closeForumTopic"),1);
+  assert.match(h.calls.at(-1).text,/已确认关闭/);
+  assert.equal(h.db.next().due,h.now()+10000);
+});
+test("excessive verification fan-out rolls back safely without jamming a full queue",async()=>{
+  const h=rig();await h.send(h.pm(11,1));
+  const c=h.db.user(11).challenge;
+  h.db.tx(()=>{
+    h.db.push({type:"answer",uid:11,mid:c.mid,token:c.token,choice:c.correct,cb:"1"});
+    for(let i=0;i<319;i++) h.db.push({type:"notice",chat:11,text:"test"},10000);
+  });
+  await h.pump();
   assert.deepEqual(h.failures(),["capacity"]);
-  assert.equal(h.db.user(11).closed,false);
+  assert.equal(h.db.user(11).verified,0);
   assert.equal(h.db.next().due,h.now()+10000);
 });
 test("outbound origin pinned and redirect rejected",async t=>{
@@ -882,7 +897,7 @@ test("indefinite pause survives restarts and midnight; both directions stop, mod
   assert.equal(h.lastResponse.headers.get("X-Pause-Wait"),null);
   const n=h.stubCalls;
   for(let i=2;i<20;i++) await h.send(h.pm(11,i));
-  assert.equal(h.stubCalls,n);
+  assert.equal(h.stubCalls,n+18); // Every distinct update consults the singleton.
   h.advance(4000);await h.send(h.pm(11,20));
   assert.equal(await h.lastResponse.text(),"OK");
   await h.send(h.admin(82,"/ban"));
@@ -989,18 +1004,30 @@ test("pause notices stop at the daily cap and do not enqueue or store messages",
   assert.equal(h.db.run("SELECT count(*) AS n FROM users").n,0);
 });
 
-test("status traffic cannot exhaust reserved resume capacity or bypass daily limits",async()=>{
-  const h=rig();
-  await h.send(h.admin(0,"/pause"));
-  h.db.tx(m=>m.controls=50);
+test("all protective commands share one overflow pool; normal commands use ordinary budget first",async()=>{
+  const h=rig();h.seed(11,81);
+  const usage=()=>JSON.parse(h.db.run("SELECT usage FROM config").usage);
   await h.send(h.admin(0,"/status"));
-  assert.equal(h.count("getChatMember"),1);
-  await h.send(h.admin(0,"/resume"));
-  assert.equal(h.count("getChatMember"),2);
-  assert.equal(h.db.service.until,h.now());
-  h.db.tx(m=>m.resumes=10);
-  await h.send(h.admin(0,"/resume"));
-  assert.equal(h.count("getChatMember"),2);
+  assert.equal(usage().reserved,0);
+  h.db.tx(m=>m.received=2000);
+  assert.equal(await h.request(h.pm(11,1)),503);
+  for(const [thread,cmd] of [[81,"/ban"],[81,"/close"],[0,"/pause"],[0,"/resume"],[0,"/usage"],[0,"/status"],[0,"/cleanup"],[0,"/recover 999"]])
+    assert.equal(await h.send(h.admin(thread,cmd)),200);
+  assert.equal(usage().reserved,8);
+  assert.ok(h.db.user(11).ban && h.db.user(11).closed);
+  assert.equal(await h.send(h.admin(81,"/trust")),503);
+  assert.equal(await h.send(h.admin(81,"/unban")),503);
+  h.roles.delete(44);
+  await h.send(h.admin(0,"/pause",44));
+  assert.notEqual(h.db.service.until,-1);
+  h.db.tx(m=>m.reserved=60);
+  const n=h.count("getChatMember");
+  assert.equal(await h.send(h.admin(0,"/pause")),503);
+  assert.equal(h.count("getChatMember"),n);
+  h.advance(DAY);h.restart();
+  await h.send(h.admin(0,"/pause"));
+  assert.equal(h.db.service.until,-1);
+  assert.equal(usage().reserved,0);
 });
 
 test("priority pause cancels queued work but keeps ambiguous topic creation locked for recovery",async()=>{
@@ -1019,4 +1046,231 @@ test("priority pause cancels queued work but keeps ambiguous topic creation lock
   assert.equal(h.count("createForumTopic"),0);
   await h.send(h.admin(0,"/recover 2"));
   assert.equal(h.db.user(12).creating,undefined);
+});
+
+test("manual resume notifies ambiguous same-second senders; other isolates never swallow fresh messages",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  const other={...h.env};
+  const sendOther=async msg=>{
+    msg.message.date=Math.floor(h.now()/1000);
+    const r=await webhook(new Request("https://test.invalid/webhook",{method:"POST",
+      headers:{"content-type":"application/json","X-Telegram-Bot-Api-Secret-Token":other.WEBHOOK_SECRET},
+      body:JSON.stringify(msg)}),other);
+    await h.pump();return r;
+  };
+  await h.send(h.admin(0,"/pause"));
+  await sendOther(h.pm(11,1));h.advance(1234);
+  await h.send(h.admin(0,"/resume"));h.advance(300);
+  const response=await sendOther(h.pm(11,2));
+  assert.match((await response.json()).text,/恢复.*重发/);
+  await sendOther(h.admin(81,"same second"));
+  assert.match(h.calls.at(-1).text,/恢复.*重发/);
+  assert.equal(h.count("copyMessage")+h.count("forwardMessage"),0);
+  h.advance(500);
+  const next=h.pm(11,3);await sendOther(next);await sendOther(next);
+  await sendOther(h.admin(81,"new"));
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.count("copyMessage"),1);
+});
+test("fractional timed pause resumes at the next whole second with no replay",async()=>{
+  const h=rig();h.seed(11,81);h.advance(250);
+  await h.send(h.admin(0,"/pause 1"));
+  assert.equal(h.db.service.until%1000,0);
+  const old=h.pm(11,1);old.message.date=h.db.service.until/1000-1;
+  h.advance(60750);h.restart();
+  const fresh=h.pm(11,2);fresh.message.date=h.now()/1000;
+  await h.send(old);await h.send(fresh);
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[2]);
+});
+test("failed and ambiguous topic changes stay closed and notify General",async()=>{
+  for(const failure of [{ok:false},{unknown:true},{ok:true,result:false}]) {
+    const h=rig();h.seed(11,81);
+    h.override=m=>m.endsWith("ForumTopic")?failure:null;
+    for(const cmd of ["/close","/open"]) {
+      await h.send(h.admin(81,cmd));
+      assert.ok(h.db.user(11).closed);
+      assert.match(h.calls.at(-1).text,/未确认/);
+      assert.equal(h.calls.at(-1).message_thread_id,undefined);
+    }
+    await h.send(h.pm(11,1));await h.send(h.admin(81,"reply"));
+    assert.equal(h.count("copyMessage")+h.count("forwardMessage"),0);
+    h.override=undefined;await h.send(h.admin(81,"/open"));
+    assert.equal(h.db.user(11).closed,false);
+  }
+});
+test("topic reopen stays closed while retrying; newer close supersedes stale open after restart",async()=>{
+  const h=rig();h.seed(11,81);
+  await h.send(h.admin(81,"/close"));
+  h.override=m=>m==="reopenForumTopic"?{retry:10}:null;
+  await h.send(h.admin(81,"/open"));assert.ok(h.db.user(11).closed);
+  h.override=undefined;await h.send(h.admin(81,"/close"));h.advance(10000);h.restart();await h.pump();
+  assert.ok(h.db.user(11).closed);
+  assert.equal(h.count("reopenForumTopic"),1);
+});
+test("cold status reads actual daily limits, pending queue and next reset",async()=>{
+  const h=rig();h.db.tx(m=>m.received=2000);h.restart();
+  await h.send(h.admin(0,"/status"));
+  const text=h.calls.at(-1).text;
+  for(const term of ["实际接收","业务更新","08:00","2000","待处理","预留"]) assert.ok(text.includes(term),term);
+  assert.equal(await h.send(h.pm(11,1)),503);
+});
+test("storage pressure runs bounded GC on rejected intake even when idle; status and cleanup still work",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);
+  await h.send(h.pm(11,1));h.seed(12,82);h.advance(31*DAY);h.restart();
+  h.ctx.storage.sql.databaseSize=256*1024*1024+1;
+  assert.equal(await h.request(h.pm(11,2)),503);
+  assert.equal(h.db.user(11),undefined);
+  assert.equal(h.db.lookup(82),12);
+  assert.equal(await h.send(h.admin(0,"/status")),200);
+  assert.match(h.calls.at(-1).text,/存储/);
+  assert.equal(await h.send(h.admin(0,"/cleanup")),200);
+  assert.match(h.calls.at(-1).text,/清理.*存储/);
+  assert.equal(h.count("sendChatAction"),0);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+  h.ctx.storage.sql.databaseSize=200*1024*1024;h.advance(6000);
+  assert.equal(await h.send(h.pm(12,3)),200);
+  assert.equal(h.count("forwardMessage"),1);
+});
+test("GC skips linked rows with the thread index and protects bans, trust and uncertain topics",()=>{
+  const h=rig();
+  h.db.tx(()=>{
+    for(let uid=1;uid<=150;uid++){
+      const thread=uid<=100?uid+100:null;
+      h.db.save({uid,thread,pending:[],albums:{},epoch:1,verified:uid===102?"trusted":0,
+        ban:uid===101,creating:uid===103?"pending":undefined,closed:uid===104});
+    }
+  });
+  h.advance(31*DAY);h.db.collect();
+  for(const id of [1,100,101,102,103,104]) assert.ok(h.db.user(id));
+  assert.equal(h.db.user(105),undefined);
+  assert.ok(h.db.user(150));
+  const stats=JSON.parse(h.db.run("SELECT usage FROM config").usage).gcStats;
+  assert.equal(stats.removed,24);
+  h.advance(300000);h.db.collect();
+  assert.equal(h.db.user(150),undefined);
+});
+test("pre-verification album overflow warns once with the number kept",async()=>{
+  const h=rig();
+  for(let i=1;i<=10;i++)await h.send(h.pm(11,i,"pics"));
+  const messages=h.calls.filter(c=>c.method==="sendMessage"&&!c.reply_markup);
+  assert.equal(messages.length,1);
+  assert.match(messages[0].text,/相册.*5.*补发/);
+  await h.send(h.answer(11,h.db.user(11).challenge));h.advance(2000);await h.pump();
+  assert.deepEqual(h.calls.find(c=>c.method==="forwardMessages").message_ids,[1,2,3,4,5]);
+});
+
+test("status reports global throttling and SQL admission pressure after restart",async()=>{
+  const h=rig();h.db.tx(m=>{m.buckets={global:{value:0,stamp:h.now()}};});
+  await h.send(h.admin(0,"/status"));
+  assert.match(h.calls.at(-1).text,/全局限流/);
+  h.db.tx(m=>m.write=60000);
+  h.restart();h.advance(1000);await h.send(h.admin(0,"/status"));
+  assert.match(h.calls.at(-1).text,/SQL 写入.*[\s\S]*08:00/);
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).reserved,2);
+});
+test("maintenance reserve is deduplicated, survives restart and never overrides absolute budget",async()=>{
+  const h=rig();h.db.tx(m=>m.received=2000);
+  const x=h.admin(0,"/status");
+  h.override=m=>m==="sendMessage"?{retry:5}:null;
+  await h.send(x);h.override=undefined;
+  h.restart();h.advance(5000);await h.pump();
+  await h.send({...x,update_id:900});
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).reserved,1);
+  h.db.tx(m=>m.write=78000);
+  assert.equal(await h.send(h.admin(0,"/pause")),503);
+  assert.equal(h.db.service.until,undefined);
+});
+test("topic retry exhaustion, crash and role revocation never enable forwarding",async()=>{
+  for(const mode of ["exhausted","crash","revoked"]) {
+    const h=rig();h.seed(11,81);
+    await h.send(h.admin(81,"/close"));
+    h.override=m=>m==="reopenForumTopic"?{retry:mode==="exhausted"?3700:2}:null;
+    await h.send(h.admin(81,"/open"));
+    if(mode==="crash") h.raw.exec("UPDATE tasks SET phase='sending' WHERE due IS NOT NULL");
+    if(mode==="revoked") h.roles.delete(33);
+    h.advance(2500);h.restart();await h.pump();
+    assert.ok(h.db.user(11).closed);
+    assert.equal(h.count("reopenForumTopic"),1);
+    assert.match(h.calls.at(-1).text,/未确认/);
+  }
+});
+test("pressure cleanup with no progress backs off across cold starts, without alarms",async()=>{
+  const h=rig();h.ctx.storage.sql.databaseSize=257*1024*1024;
+  assert.equal(await h.send(h.pm(11,1)),503);
+  const stats=()=>JSON.parse(h.db.run("SELECT usage FROM config").usage).gcStats;
+  const at=stats().at;
+  h.advance(60000);h.restart();
+  assert.equal((await h.bot.accept({type:"private",uid:11,mid:2,update:2})).status,503);
+  assert.equal(stats().at,at);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+  h.advance(840000);
+  assert.equal((await h.bot.accept({type:"private",uid:11,mid:3,update:3})).status,503);
+  assert.ok(stats().at>at);
+});
+test("unlinked sweep uses the existing thread index without a temporary sort",()=>{
+  const h=rig();
+  const plan=h.raw.prepare("EXPLAIN QUERY PLAN SELECT uid,data FROM users WHERE thread IS NULL AND uid>? ORDER BY uid LIMIT ?").all(0,48);
+  assert.ok(plan.some(r=>r.detail.includes("USING INDEX") && r.detail.includes("thread")));
+  assert.ok(!plan.some(r=>r.detail.includes("TEMP B-TREE")));
+});
+
+test("same-day upgrade combines the old counters exactly once, including after restart",async()=>{
+  const h=rig();
+  h.db.tx(m=>{delete m.reserved;m.controls=45;m.resumes=8;m.received=2000;});
+  await h.send(h.admin(0,"/status"));
+  assert.match(h.calls.at(-1).text,/54 \/ 60/);
+  h.restart();
+  await h.send(h.admin(0,"/status",44));
+  assert.match(h.calls.at(-1).text,/55 \/ 60/);
+  const m=JSON.parse(h.db.run("SELECT usage FROM config").usage);
+  assert.equal(m.controls,undefined);assert.equal(m.resumes,undefined);
+});
+test("only authorized cleanup runs a pressure batch; status stays accessible if collection fails",async()=>{
+  const h=rig();h.ctx.storage.sql.databaseSize=257*1024*1024;
+  let runs=0;
+  h.db.collect=()=>{runs++;throw Error("injected");};
+  h.roles.delete(44);
+  await h.send(h.admin(0,"/cleanup",44));assert.equal(runs,0);
+  await h.send(h.admin(0,"/cleanup"));
+  assert.equal(runs,1);
+  assert.match(h.calls.at(-1).text,/清理失败/);
+  await h.send(h.admin(0,"/status"));
+  assert.match(h.calls.at(-1).text,/实际接收.*存储/);
+  assert.equal(runs,1);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("a pressure cleanup command reclaims at most one batch, including on cold start",async()=>{
+  const h=rig();
+  h.db.tx(()=>{
+    for(let uid=1;uid<=60;uid++) h.db.save({uid,thread:null,epoch:1,albums:{},pending:[]});
+  });
+  h.advance(31*DAY);h.restart();h.ctx.storage.sql.databaseSize=257*1024*1024;
+  await h.send(h.admin(0,"/cleanup"));
+  assert.equal(h.db.run("SELECT COUNT(*) AS n FROM users").n,36);
+  assert.match(h.calls.at(-1).text,/移除 24 条/);
+});
+test("mixed messages report only the buffered items in the current album",async()=>{
+  const h=rig();
+  await h.send(h.pm(11,1));await h.send(h.pm(11,2));
+  for(let i=3;i<=8;i++) await h.send(h.pm(11,i,"mixed"));
+  assert.match(h.calls.at(-1).text,/本相册已暂存 3 项/);
+});
+
+test("late confirmation retry cannot announce an obsolete topic state",async()=>{
+  const h=rig();h.seed(11,81);
+  h.override=m=>m==="sendMessage"?{retry:10}:null;
+  await h.send(h.admin(81,"/close"));
+  h.override=undefined;await h.send(h.admin(81,"/open"));
+  h.restart();h.advance(10000);await h.pump();
+  assert.equal(h.count("sendMessage"),2);
+  assert.match(h.calls.at(-1).text,/已确认开启/);
+  assert.equal(h.db.user(11).closed,false);
+});
+test("ordinary traffic and trust grants cannot borrow from reserved queue slots",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.tx(()=>{for(let i=0;i<256;i++) h.db.push({type:"notice",chat:11,text:"test"},5000);});
+  assert.equal(await h.send(h.admin(81,"/trust")),503);
+  assert.equal(await h.send(h.admin(81,"/ban")),200);
+  assert.ok(h.db.user(11).ban);
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).reserved,1);
 });
