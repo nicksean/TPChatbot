@@ -4,11 +4,16 @@ import {DAY} from "./store.js";
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 export function question(draw=random) {
   if (draw(2)) return questions[draw(questions.length)];
-  // Skip the first two pairs (1 + 1 and 1 + 2).
-  const pair=2+draw(20*15-2);
-  const a=1+Math.floor(pair/15), b=1+pair%15, sum=a+b;
-  return {question:a+" 加 "+b+" 等于几？",correct_answer:String(sum),
-    incorrect_answers:[sum-1,sum+1,sum+2+draw(4)].map(String)};
+  // Pick the operation and operand widths directly. Ordering a subtraction
+  // keeps its result nonnegative without rejecting or redrawing any pair.
+  const subtract=draw(2)===1, twoDigits=draw(2)===1;
+  let a=10+draw(90), b=twoDigits ? 10+draw(90) : 1+draw(9);
+  if(subtract && b>a) [a,b]=[b,a];
+  const answer=subtract ? a-b : a+b;
+  const first=Math.max(0,answer-draw(4));
+  const options=[first,first+1,first+2,first+3];
+  return {question:a+(subtract?" 减 ":" 加 ")+b+" 等于几？",correct_answer:String(answer),
+    incorrect_answers:options.filter(n=>n!==answer).map(String)};
 }
 const token = () => crypto.randomUUID().replaceAll("-","");
 const fresh = uid => ({uid,thread:null,epoch:1,verified:0,closed:false,ban:false,albums:{},pending:[]});

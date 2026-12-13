@@ -57,8 +57,11 @@ async function main() {
     assert.equal(calls.length,1);
     const buttons=calls[0][1].reply_markup.inline_keyboard.flat();
     const q=(await import("../src/questions.js")).questions.find(q=>calls[0][1].text.includes(q.question));
-    const nums=calls[0][1].text.match(/(\d+) 加 (\d+)/);
-    const correct=q?.correct_answer??String(Number(nums[1])+Number(nums[2]));
+    let correct=q?.correct_answer;
+    if(!q) {
+      const [,a,op,b]=calls[0][1].text.match(/(\d{2}) (加|减) (\d{1,2}) 等于几？$/);
+      correct=String(op==="加" ? Number(a)+Number(b) : Number(a)-Number(b));
+    }
     const data=buttons.find(b=>b.text===correct).callback_data;
     assert.equal((await send({update_id:2,callback_query:{id:"9",data,from:a,
       message:{message_id:77,from:{id:555},chat}}})).status,200);

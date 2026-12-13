@@ -797,21 +797,53 @@ test("GC uses the active queue index and its persisted interval survives cold st
   assert.equal(next,h.now()+300000);
 });
 
-test("removed quizzes stay out of both the fixed bank and generated additions",()=>{
-  const fixed=new Set(questions.map(q=>q.question));
-  assert.equal(fixed.size,11);
-  for(const text of ["正常人有几只眼睛？","1 加 1 等于几？","1 加 2 等于几？","小狗发出的叫声通常是？","在天上飞的交通工具是什么？"])
-    assert.ok(!fixed.has(text));
-  const generated=new Set();
-  for(let i=0;i<298;i++){
-    const q=question(n=>{if(n===2 || n===4)return 0;assert.equal(n,298);return i;});
-    const [,a,b]=q.question.match(/^(\d+) 加 (\d+) 等于几？$/);
-    assert.equal(Number(q.correct_answer),Number(a)+Number(b));
-    generated.add(q.question);
+test("fixed bank includes the airplane, keeps distinct options and leaves addition and subtraction to the generator",()=>{
+  assert.equal(new Set(questions.map(q=>q.question)).size,questions.length);
+  assert.equal(questions.find(q=>q.question==="在天上飞的交通工具是什么？")?.correct_answer,"飞机");
+  for(const [i,q] of questions.entries()) {
+    const draws=[1,i];
+    assert.equal(question(()=>draws.shift()),q);
+    assert.doesNotMatch(q.question,/\d+\s*[加减]\s*\d+/);
+    assert.notEqual(q.question,"正常人有几只眼睛？");
+    assert.notEqual(q.question,"小狗发出的叫声通常是？");
+    assert.equal(q.incorrect_answers.length,3);
+    assert.equal(new Set([q.correct_answer,...q.incorrect_answers]).size,4);
   }
-  assert.equal(generated.size,298);
-  for(let a=1;a<=20;a++) for(let b=1;b<=15;b++)
-    assert.equal(generated.has(a+" 加 "+b+" 等于几？"),a!==1 || b>2);
+});
+
+test("all four arithmetic formats cover every permitted pair and have exactly one correct answer",()=>{
+  const seen=new Set();
+  for(const op of ["加","减"]) for(const digits of [1,2]) {
+    const low=digits===1 ? 1 : 10, count=digits===1 ? 9 : 90;
+    for(let a=10;a<=99;a++) for(let b=low;b<low+count;b++) {
+      for(let slot=0;slot<4;slot++) {
+        const draws=[0,Number(op==="减"),digits-1,a-10,b-low,slot];
+        const bounds=[2,2,2,90,count,4];
+        let index=0;
+        const q=question(n=>{
+          assert.equal(n,bounds[index]);
+          return draws[index++];
+        });
+        assert.equal(index,draws.length);
+        const [,left,sign,right]=q.question.match(/^([1-9]\d) (加|减) ([1-9]\d?) 等于几？$/);
+        assert.equal(sign,op);
+        assert.equal(right.length,digits);
+        const answer=op==="加" ? Number(left)+Number(right) : Number(left)-Number(right);
+        assert.ok(answer>=0);
+        assert.equal(q.correct_answer,String(answer));
+        assert.equal(q.incorrect_answers.length,3);
+        const options=new Set([q.correct_answer,...q.incorrect_answers]);
+        assert.equal(options.size,4);
+        for(const option of options) assert.match(option,/^(0|[1-9]\d*)$/);
+        seen.add(q.question);
+      }
+    }
+  }
+  for(let a=10;a<=99;a++) for(let b=1;b<=99;b++) {
+    assert.ok(seen.has(a+" 加 "+b+" 等于几？"));
+    assert.equal(seen.has(a+" 减 "+b+" 等于几？"),a>=b);
+  }
+  assert.equal(seen.size,13815);
 });
 
 test("service controls reject wrong chat, topic, sender, malformed durations and revoked roles",async()=>{
