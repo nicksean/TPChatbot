@@ -46,7 +46,7 @@ function rig(legacy=false) {
   state.restart();
   env.BOT={idFromName:n=>n,get:()=>({fetch:async(url,init)=>{
     state.stubCalls++;
-    if(url.startsWith("https://internal/restore/")) return restore(state.bot,new Request(url,init));
+    if(url.startsWith("https://internal/restore/") || url.startsWith("https://internal/migrate/")) return restore(state.bot,new Request(url,init));
     if(url==="https://internal/setup") return register(state.bot,new Request(url,init));
     return state.bot.accept(JSON.parse(init.body));
   }})};
@@ -1295,21 +1295,22 @@ function stopRig(base=origin) {
     if(method==="setWebhook") {h.url=b.url;return {ok:true,result:true};}
   };
   h.post=async data=>{const status=await h.request(data,{origin:base});await h.pump();return status;};
-  h.ask=async()=>{
-    await h.post(h.admin(0,"/shutdown"));
+  h.ask=async(cmd="/shutdown")=>{
+    await h.post(h.admin(0,cmd));
     const message=h.calls.filter(c=>c.method==="sendMessage"&&c.chat_id===33).at(-1);
-    assert.ok(message?.text.includes("完全停服确认"));
+    assert.ok(message?.text.includes(cmd.startsWith("/migrate")?"更换机器人确认":"完全停服确认"));
     const [[copy],[yes,no]]=message.reply_markup.inline_keyboard;
     const path=message.text.match(/\/restore\/[0-9a-f]{32}/)[0];
     const mid=JSON.parse(h.db.run("SELECT usage FROM config").usage).shutdownRequest.mid;
     const callback=(data= yes.callback_data,uid=33)=>{
       const q=h.answer(uid,{mid,token:"0".repeat(32),correct:0});
       q.callback_query.message.has_protected_content=true;
+      q.callback_query.message.from.id=Number(h.env.BOT_TOKEN.split(":")[0]);
       q.callback_query.data=data;return q;
     };
-    return {path,code:copy.copy_text.text,callback,yes:yes.callback_data,no:no.callback_data};
+    return {path,move:message.text.match(/\/migrate\/[0-9a-f]{32}/)?.[0],code:copy.copy_text.text,callback,yes:yes.callback_data,no:no.callback_data};
   };
-  h.stop=async()=>{const prompt=await h.ask();await h.post(prompt.callback());return prompt;};
+  h.stop=async cmd=>{const prompt=await h.ask(cmd);await h.post(prompt.callback());return prompt;};
   return h;
 }
 function restoreRequest(h,prompt,opts={}) {
@@ -1538,4 +1539,264 @@ test("a scheduled retry from an older shutdown prompt cannot beat a newer cancel
   await h.post(p.callback(p.no));h.advance(2100);await h.pump();
   assert.equal(h.count("deleteWebhook"),0);
   assert.equal(h.db.service.offline,undefined);
+});
+
+function redeploy(h,id=777,hook="c",setup="d") {
+  h.env.BOT_TOKEN=id+":"+"K".repeat(32);
+  h.env.WEBHOOK_SECRET=hook.repeat(32);
+  h.env.SETUP_SECRET=setup.repeat(32);
+  h.restart();
+  h.intercept=(method,b)=>{
+    const block=h.block?.(method,b);
+    if(block) return block;
+    if(method==="getMe") return {ok:true,result:{is_bot:true,id}};
+    if(method==="getChat") return {ok:true,result:{id:-100123,type:"supergroup",is_forum:true}};
+    if(method==="getChatMember" && b.user_id===id)
+      return {ok:true,result:{user:{id},status:"administrator",can_manage_topics:true}};
+  };
+}
+function switchRequest(h,p,opts={}) {
+  const path=opts.path??p.move, base=opts.base??origin;
+  const time=String(opts.time??Date.now());
+  const proof=createHmac("sha256",opts.key??h.env.SETUP_SECRET).update("tpchatbot:migrate:v1|"+
+    path.split("/").at(-1)+"|"+(opts.bot??h.env.BOT_TOKEN.split(":")[0])+"|"+base+"/webhook|"+time).digest("hex");
+  return webhook(new Request(base+path,{method:"POST",headers:{
+    Origin:opts.origin??base,"X-Setup-Time":time,"X-Setup-Proof":proof},body:opts.body}),h.env);
+}
+const config=h=>JSON.parse(h.db.run("SELECT usage FROM config").usage);
+test("migration requires a fresh General request, current admin and distinct private button",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const fwd=h.admin(0,"/migrate");fwd.message.forward_origin={};
+  for(const bad of [fwd,h.admin(10,"/migrate"),h.admin(0,"/migrate",99),h.pm(33,4,"","/migrate"),
+    h.admin(0,"/migrate 555"),h.admin(0,"/migrate 0"),h.admin(0,"/migrate 777:invalid")]) await h.post(bad);
+  assert.equal(h.stubCalls,0);
+  const p=await h.ask("/migrate 777");
+  await h.post(p.callback(p.yes,44));
+  await h.post(p.callback(p.yes.replace("mg:","sd:")));
+  h.roles.delete(33);
+  await h.post(p.callback());
+  h.roles.add(33);
+  h.advance(60001);
+  await h.post(p.callback());
+  const q=await h.ask("/migrate");
+  await h.post(q.callback(q.no));
+  await h.post(q.callback());
+  assert.equal(h.count("deleteWebhook"),0);
+  assert.equal(h.db.service.offline,undefined);
+});
+test("migration isolates old topics, trust, pending albums, challenges and update IDs but inherits bans and budgets",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.seed(11,81);h.seed(12,82);
+  await h.post(h.admin(82,"/ban"));
+  const old=h.pm(11,1,"album");
+  await h.post(old);await h.post(h.pm(13,1));
+  assert.ok(h.db.user(13).challenge);
+  const p=await h.stop("/migrate 777");
+  assert.equal(h.url,"");
+  assert.equal(h.db.due(),undefined);
+  const before=config(h);
+  redeploy(h);
+  const page=await webhook(new Request(origin+p.move),h.env);
+  const html=await page.text();
+  assert.equal(page.status,200);
+  assert.match(html,/新机器人 ID 为 777/);
+  for(const secret of [h.env.BOT_TOKEN,h.env.WEBHOOK_SECRET,h.env.SETUP_SECRET,p.code]) assert.ok(!html.includes(secret));
+  const res=await switchRequest(h,p);
+  assert.equal(res.status,200,await res.text());
+  assert.equal(config(h).api,before.api+7);
+  assert.equal(config(h).received,before.received);
+  assert.equal(config(h).reserved,before.reserved);
+  assert.equal(h.calls.find(c=>c.method==="setWebhook").drop_pending_updates,true);
+  h.restart();
+  assert.equal((await switchRequest(h,p)).status,404);
+  assert.equal(h.db.service.generation,1);
+  assert.equal(h.db.lookup(81),undefined);
+  assert.equal(h.db.lookup(82),undefined);
+  assert.equal(h.db.user(11).verified,0);
+  assert.equal(h.db.user(13,true).challenge,undefined);
+  assert.deepEqual(h.db.user(11).pending,[]);
+  assert.equal(h.db.user(12).ban,true);
+  assert.equal((await h.bot.accept({type:"private",uid:11,mid:5,botId:"555"})).status,403);
+  assert.equal(await h.request(old,{auth:"X".repeat(42)}),403);
+  h.advance(2100);
+  const stale=h.pm(41,8);stale.message.date=Math.floor(h.now()/1000)-3;
+  await h.post(stale);assert.equal(h.db.user(41),undefined);
+  await h.post(h.admin(81,"private-sample"));await h.post(h.admin(81,"/trust"));
+  assert.equal(h.count("copyMessage"),0);
+  assert.equal(h.db.user(11).verified,0);
+  const msg=h.pm(11,1);msg.update_id=old.update_id;
+  await h.post(msg);await h.post(msg);
+  const challenge=h.db.user(11).challenge;
+  assert.ok(challenge);
+  assert.equal(h.db.run("SELECT uid FROM retired_topics WHERE thread=81").uid,11);
+  const answer=h.answer(11,challenge);answer.callback_query.message.from.id=777;
+  await h.post(answer);
+  assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.db.lookup(101),11);
+  assert.ok(h.db.threadTaken(81));
+  assert.equal(h.db.lookup(81),undefined);
+  await h.post(h.admin(101,"/ban"));
+  await h.post(h.admin(0,"/unban 11"));
+  assert.ok(h.db.user(11).ban);
+  await h.post(h.pm(12,3));assert.equal(h.db.user(12).challenge,undefined);
+  h.roles.delete(44);await h.post(h.admin(0,"/unban 12",44));
+  assert.ok(h.db.user(12).ban);
+  await h.post(h.admin(0,"/unban 12"));
+  assert.equal(h.db.user(12).ban,false);
+  await h.post(h.pm(12,4));assert.ok(h.db.user(12).challenge);
+});
+test("migration rejects bad signatures, origins, old secrets, swapped targets and missing privileges before registration",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.stop("/migrate 777");
+  redeploy(h,778);
+  assert.equal((await switchRequest(h,p)).status,409);
+  redeploy(h,777,"b");
+  assert.equal((await switchRequest(h,p)).status,403);
+  redeploy(h);
+  const n=h.stubCalls;
+  for(const opts of [{key:p.code},{origin:"https://wrong.example"},{body:"bad"},{time:h.now()-61000},{bot:778}])
+    assert.equal((await switchRequest(h,p,opts)).status,403);
+  assert.equal(n,h.stubCalls);
+  h.env.ADMIN_IDS="44";
+  assert.equal((await switchRequest(h,p)).status,403);
+  h.env.ADMIN_IDS="33,44";
+  h.env.SUPERGROUP_ID="-100987";h.restart();
+  assert.equal((await switchRequest(h,p)).status,404);
+  h.env.SUPERGROUP_ID="-100123";h.restart();
+  for(const method of ["getMe","getChat","getChatMember"]) {
+    h.block=m=>m===method?{ok:true,result:{id:777,user:{id:777},status:"administrator"}}:null;
+    assert.equal((await switchRequest(h,p)).status,403);
+    h.advance(61000);
+  }
+  h.block=null;h.roles.delete(33);
+  assert.equal((await switchRequest(h,p)).status,403);
+  h.roles.add(33);h.advance(61000);h.url=origin+"/webhook";
+  assert.equal((await switchRequest(h,p)).status,409);
+  h.advance(DAY);
+  assert.equal((await switchRequest(h,p)).status,410);
+  assert.equal(h.count("setWebhook"),0);
+});
+test("regular shutdown and unconfirmed deletion do not authorize migration",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.stop();
+  redeploy(h);
+  assert.equal((await switchRequest(h,p,{path:p.path.replace("restore","migrate")})).status,404);
+  const k=stopRig();k.intercept=m=>m==="deleteWebhook"?{unknown:true}:null;
+  const q=await k.stop("/migrate");
+  redeploy(k);
+  assert.equal((await switchRequest(k,q)).status,404);
+  assert.equal(k.count("getMe"),0);
+});
+test("old bot recovery cancels an unused migration; storage pressure blocks migration",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const original={...h.env},p=await h.stop("/migrate");
+  redeploy(h);h.db.sql.databaseSize=256*1024*1024;
+  assert.equal((await switchRequest(h,p)).status,503);
+  h.db.sql.databaseSize=0;
+  Object.assign(h.env,original);h.restart();
+  assert.equal((await restoreRequest(h,p)).status,200);
+  redeploy(h);
+  assert.equal((await switchRequest(h,p)).status,404);
+  assert.equal(h.count("getMe"),0);
+});
+test("concurrent migration and interrupted registration pin the same target, prohibit restore and avoid a second drop",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const original={...h.env},p=await h.stop("/migrate");
+  redeploy(h);
+  h.block=(m,b)=>{if(m==="setWebhook"){h.url=b.url;return {unknown:true};}};
+  const both=await Promise.all([switchRequest(h,p),switchRequest(h,p)]);
+  assert.deepEqual(both.map(r=>r.status).sort(),[429,502]);
+  assert.equal(h.count("setWebhook"),1);
+  h.advance(61000);
+  Object.assign(h.env,original);h.restart();
+  assert.equal((await restoreRequest(h,p)).status,404);
+  redeploy(h,779);
+  assert.equal((await switchRequest(h,p)).status,409);
+  redeploy(h,777,"f");
+  assert.equal((await switchRequest(h,p)).status,409);
+  redeploy(h);h.block=null;
+  assert.equal((await switchRequest(h,p)).status,200);
+  assert.deepEqual(h.calls.filter(c=>c.method==="setWebhook").map(c=>c.drop_pending_updates),[true,false]);
+  assert.equal((await switchRequest(h,p)).status,404);
+});
+
+test("custom domain migration page signs locally, sends no secrets and works once across cold starts",async t=>{
+  const base="https://bot.example.org",h=stopRig(base);t.mock.method(Date,"now",h.now);
+  h.env.WEBHOOK_ORIGIN=base;
+  const p=await h.stop("/migrate 777");
+  redeploy(h);
+  const before=h.stubCalls;
+  assert.equal((await switchRequest(h,p)).status,400);
+  const html=await (await webhook(new Request(base+p.move),h.env)).text();
+  assert.equal(h.stubCalls,before);
+  const nodes={target:{textContent:base+"/webhook"},register:{},secret:{value:h.env.SETUP_SECRET},result:{}};
+  const browserFetch=async(path,init)=>{
+    assert.equal(path,p.move);
+    for(const key of [h.env.SETUP_SECRET,h.env.BOT_TOKEN,h.env.WEBHOOK_SECRET,p.code])
+      assert.ok(!JSON.stringify(init).includes(key));
+    return webhook(new Request(base+path,{...init,headers:{...init.headers,Origin:base}}),h.env);
+  };
+  runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1],
+    {document:{getElementById:id=>nodes[id]},crypto:globalThis.crypto,TextEncoder,fetch:browserFetch});
+  await Promise.all([nodes.register.onclick(),nodes.register.onclick()]);
+  assert.equal(nodes.secret.value,"");
+  assert.equal(nodes.register.textContent,"已更换机器人");
+  h.restart();
+  assert.equal((await switchRequest(h,p,{base})).status,404);
+  assert.equal(h.count("setWebhook"),1);
+  assert.equal(h.url,base+"/webhook");
+});
+test("an ambiguous registration of the old bot cancels migration before external I/O",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.stop("/migrate");
+  h.intercept=method=>method==="setWebhook"?{unknown:true}:null;
+  assert.equal((await restoreRequest(h,p)).status,502);
+  h.advance(61000);
+  redeploy(h);
+  assert.equal((await switchRequest(h,p)).status,404);
+  assert.equal(h.count("getMe"),0);
+});
+test("registration rollback on SQLite failure keeps bans and scope, allows safe retry and a second migration",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.seed(12,82);await h.post(h.admin(82,"/ban"));
+  const p=await h.stop("/migrate 777");
+  redeploy(h);
+  h.raw.exec("CREATE TRIGGER fail_switch BEFORE UPDATE OF scope ON config BEGIN SELECT RAISE(ABORT,'busy'); END");
+  assert.equal((await switchRequest(h,p)).status,502);
+  assert.equal(h.db.run("SELECT scope FROM config").scope,"555:-100123:fresh");
+  assert.equal(h.db.run("SELECT 1 FROM used_setup_keys"),undefined);
+  h.raw.exec("DROP TRIGGER fail_switch");
+  h.advance(61000);h.restart();
+  assert.equal((await switchRequest(h,p)).status,200);
+  assert.ok(h.db.user(12).ban);
+  h.advance(2000);h.seed(11,91);
+  const q=await h.stop("/migrate 888");
+  redeploy(h,888,"f","b");
+  assert.equal((await switchRequest(h,q)).status,404);
+  redeploy(h,888,"f","a");
+  assert.equal((await switchRequest(h,q)).status,200);
+  assert.equal(h.db.service.generation,2);
+  assert.ok(h.db.user(12).ban);
+  assert.equal(h.db.lookup(91),undefined);
+  assert.equal(h.db.user(11).verified,0);
+  assert.equal((await switchRequest(h,p)).status,404);
+});
+test("migration enforces retry_after and daily API budget without accepting a direct token swap",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const original={...h.env};
+  redeploy(h);
+  assert.equal(await h.request(h.pm(11,1)),503);
+  assert.equal(h.count("setWebhook"),0);
+  Object.assign(h.env,original);h.restart();
+  const p=await h.stop("/migrate 777");
+  redeploy(h);
+  h.block=m=>m==="setWebhook"?{retry:120}:null;
+  assert.equal((await switchRequest(h,p)).status,502);
+  h.restart();h.advance(61000);
+  assert.equal((await switchRequest(h,p)).status,429);
+  h.advance(61000);h.block=null;
+  const m=config(h);m.api=7994;
+  h.db.run("UPDATE config SET usage=?",JSON.stringify(m));
+  assert.equal((await switchRequest(h,p)).status,503);
+  assert.equal(h.count("setWebhook"),1);
 });

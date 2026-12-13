@@ -84,7 +84,8 @@ export class Logic {
     if(x.type!=="private" || this.env.LEGACY_MODE!=="fresh") return false;
     const u=this.db.user(x.uid);
     // Start new challenges only in the pump, after any storage backoff.
-    if(!u || (!u.ban && !trusted(u,this.now()) && !(u.challenge?.until>this.now()))) return false;
+    if(u?.ban) return true;
+    if(!u || (!trusted(u,this.now()) && !(u.challenge?.until>this.now()))) return false;
     this.incoming(u,x);
     this.db.save(u);
     return true;

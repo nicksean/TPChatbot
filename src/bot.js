@@ -91,6 +91,9 @@ export class Engine extends Logic {
       const now=this.now();
       const state=this.db.service;
       if(state.offline) return response(200);
+      // Reject requests forwarded by an edge still running the previous deployment.
+      if((x.botId || state.generation) && x.botId!==this.env.BOT_TOKEN.split(":")[0]) return response(403);
+      if(state.cutover && x.sent && x.sent*1000<=state.cutover) return response(200);
       if(x.type==="admin" && (x.cmd || x.event) && x.sent && x.sent*1000<state.restoredAt) return response(200);
       if(business(x)) {
         if(paused(state,now)) return this.pauseResponse(x,now);
@@ -259,7 +262,7 @@ export class Engine extends Logic {
       if(role.retry || role.unknown) return retry(role.retry || 3);
       if(!role.ok) return fail("denied");
     }
-    if(x.type==="admin" && x.cmd==="/shutdown") return shutdown(this,row,x);
+    if(x.type==="admin" && (x.cmd==="/shutdown" || x.cmd==="/migrate")) return shutdown(this,row,x);
     if(control(x) || (x.type==="admin" && x.cmd==="/usage")) {
       const now=this.now();
       const text=x.cmd==="/usage" ? this.usage() : this.status(changeService(db,x,now),now);
@@ -273,6 +276,17 @@ export class Engine extends Logic {
         db.finish(row);
         if(db.take("boundary:"+x.uid,1,60000))
           this.notify(this.group,"服务刚恢复，本条回复未转发，请稍后重发。",x.thread);
+      });
+    }
+    if(x.type==="admin" && x.cmd==="/unban" && x.inherited) {
+      return db.tx(()=>{
+        db.finish(row);
+        const u=db.service.generation && db.user(x.inherited);
+        if(!db.inheritedBan(u))
+          return this.notify(this.group,"未找到继承的封禁。当前话题请在话题内使用 /unban。");
+        u.ban=false;
+        db.save(u);
+        this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
       });
     }
     if(x.type==="admin" && x.cmd==="/cleanup") return this.cleanup(row,x);
@@ -291,7 +305,7 @@ export class Engine extends Logic {
         }
         db.finish(row);
         if(x.type==="private") {
-          if(u.lastActive && (u.ban || (u.cooldown>this.now() && !u.closed))) return;
+          if(db.inheritedBan(u) || (u.lastActive && (u.ban || (u.cooldown>this.now() && !u.closed)))) return;
           this.incoming(u,x);
         } else if(x.type==="answer") {
           if(!this.answer(u,x)) return;
@@ -345,7 +359,7 @@ export class Engine extends Logic {
       }
       if(x.type==="create") {
         const t=r?.message_thread_id;
-        if(!Number.isSafeInteger(t)||t<=1||db.lookup(t)) return this.fail(row,x,"unknown");
+        if(!Number.isSafeInteger(t)||t<=1||db.threadTaken(t)) return this.fail(row,x,"unknown");
         u.thread=t;
         delete u.creating;
         this.release(u);
@@ -501,7 +515,7 @@ export class Engine extends Logic {
     const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
     const target=db.run("SELECT uid,thread FROM users WHERE uid>? ORDER BY uid LIMIT 1",m.cursor||0);
     let probe;
-    if(target?.thread) {
+    if(target?.thread && (!m.service?.generation || db.lookup(target.thread)===target.uid)) {
       probe=await this.call("sendChatAction",{chat_id:this.group,message_thread_id:target.thread,action:"typing"});
       if(probe.retry) return db.tx(()=>db.defer(row,probe.retry*1000));
     }

@@ -10,7 +10,7 @@ async function main() {
   const secret="e".repeat(32), setup="b".repeat(32);
   const convert = require("miniflare").convertV4MiniflareOptions || (x=>x);
   let currentURL="";
-  const mf=new Miniflare(convert({
+  const options={
     modules:["worker.js",...require("node:fs").readdirSync("src").map(f=>"src/"+f)]
       .map(f=>({type:"ESModule",path:path.resolve(f)})),compatibilityDate:"2025-10-01",
     durableObjects:{BOT:{className:"BotState",useSQLite:true}},
@@ -25,7 +25,9 @@ async function main() {
       if(method==="setWebhook") currentURL=body.url;
       if(method==="deleteWebhook") currentURL="";
       const result=["setWebhook","deleteWebhook","answerCallbackQuery","closeForumTopic","reopenForumTopic"].includes(method)?true:
-        method==="getChatMember"?{user:{id:33},status:"administrator"}:
+        method==="getMe"?{id:777,is_bot:true}:
+        method==="getChat"?{id:-100123,type:"supergroup",is_forum:true}:
+        method==="getChatMember"?{user:{id:body.user_id},status:"administrator",can_manage_topics:true}:
         method==="getWebhookInfo"?{url:currentURL}:
         method==="sendMessage"&&body.chat_id===33?{message_id:92,chat:{id:33,type:"private"}}:
         method==="forwardMessages"?[{message_id:81},{message_id:82}]:
@@ -33,7 +35,8 @@ async function main() {
         {message_id:77,message_thread_id:32,chat:{id:-100123}};
       return Response.json({ok:true,result});
     }
-  }));
+  };
+  const mf=new Miniflare(convert(options));
   try {
     const setupPage=await mf.dispatchFetch(origin+"/");
     assert.equal(setupPage.status,200);
@@ -143,6 +146,39 @@ async function main() {
     console.log("PASS workerd: authenticated topic close and reopen with Telegram confirmation");
     console.log("PASS workerd: timed pause, webhook notice, status, resume");
     console.log("PASS workerd + SQLite DO: webhook, duplicate, quiz, callback, topic, pending forward, album alarm");
+    await wait(1100);
+    assert.equal((await send({update_id:21,message:{message_id:21,chat:{type:"supergroup",id:-100123},
+      from:{id:33},text:"/migrate 777"}})).status,200);
+    const prompt=()=>calls.find(([m,b])=>m==="sendMessage"&&b.chat_id===33&&b.text.includes("更换机器人确认"))?.[1];
+    await waitFor(prompt);
+    const button=prompt().reply_markup.inline_keyboard[1][0];
+    const move=prompt().text.match(/\/migrate\/[0-9a-f]{32}/)[0];
+    assert.equal((await send({update_id:22,callback_query:{id:"22",from:{id:33},data:button.callback_data,
+      message:{message_id:92,from:{id:555,is_bot:true},chat:{id:33,type:"private"},has_protected_content:true}}})).status,200);
+    await waitFor(()=>calls.some(([,b])=>b.text?.includes("换机页")&&b.chat_id===-100123));
+    assert.equal(currentURL,"");
+    const newSecret="c".repeat(32),newSetup="d".repeat(32);
+    await mf.setOptions(convert({...options,bindings:{...options.bindings,BOT_TOKEN:"777:"+"K".repeat(32),
+      WEBHOOK_SECRET:newSecret,SETUP_SECRET:newSetup}}));
+    const migratePage=await mf.dispatchFetch(origin+move);
+    const issued=(await migratePage.text()).match(/const issued = "(\d+)"/)[1];
+    const auth=createHmac("sha256",newSetup).update(
+      "tpchatbot:migrate:v1|"+move.split("/").at(-1)+"|777|"+origin+"/webhook|"+issued).digest("hex");
+    const submit=()=>mf.dispatchFetch(origin+move,{method:"POST",
+      headers:{Origin:origin,"X-Setup-Time":issued,"X-Setup-Proof":auth}});
+    const migrated=await submit();
+    assert.equal(migrated.status,200,await migrated.text());
+    assert.equal((await submit()).status,404);
+    assert.equal(currentURL,origin+"/webhook");
+    assert.deepEqual(calls.slice(-7).map(c=>c[0]),["getMe","getChat","getChatMember","getChatMember",
+      "getWebhookInfo","setWebhook","getWebhookInfo"]);
+    const n=calls.length;
+    assert.equal((await send(msg)).status,403);
+    assert.equal((await send(msg,newSecret)).status,200);
+    await waitFor(()=>calls.length>n);
+    assert.equal(calls[n][0],"sendMessage");
+    assert.ok(calls[n][1].reply_markup.inline_keyboard);
+    console.log("PASS workerd: same SQLite DO across bot change, one-time registration, new quiz and old key rejected");
   } finally { await mf.dispose(); }
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

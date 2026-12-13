@@ -11,7 +11,7 @@ export class BotState extends DurableObject {
   }
   async fetch(request) {
     if (request.url==="https://internal/setup") return register(this.engine,request);
-    if (request.url.startsWith("https://internal/restore/")) return restore(this.engine,request);
+    if (request.url.startsWith("https://internal/restore/") || request.url.startsWith("https://internal/migrate/")) return restore(this.engine,request);
     if (request.url!=="https://internal/accept" || request.method!=="POST") return new Response(null,{status:404});
     return this.engine.accept(await request.json());
   }

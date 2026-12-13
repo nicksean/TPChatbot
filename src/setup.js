@@ -1,3 +1,4 @@
+import { migrate } from "./migration.js";
 import { LIMITS } from "./store.js";
 // Registration is a separate, authenticated operation. Never accept a destination
 // URL from form data, query parameters, forwarded headers or the browser.
@@ -29,18 +30,18 @@ export function destination(url, env) {
 
 // Display a public, short-lived challenge. The input has no form action or
 // name. Only the domain-bound HMAC travels from the browser to the Worker.
-function page(target, recovery="") {
+function page(target, recovery="", newBot="") {
   const restore=!!recovery;
-  const action=restore?"恢复服务":"注册 Webhook";
-  const credential=recovery && recovery!=="owner"?"私聊中的一次性恢复码":restore?"全新的 SETUP_SECRET":"一次性安装密钥";
-  const path=restore ? "/restore/"+recovery : "/setup";
-  const purpose=restore ? "tpchatbot:restore:v1|"+recovery : "tpchatbot:register:v2";
+  const action=newBot?"更换机器人":restore?"恢复服务":"注册 Webhook";
+  const credential=!newBot && recovery && recovery!=="owner"?"私聊中的一次性恢复码":restore?"全新的 SETUP_SECRET":"一次性安装密钥";
+  const path=newBot ? "/migrate/"+recovery : restore ? "/restore/"+recovery : "/setup";
+  const purpose=newBot ? migrationPurpose(recovery,newBot) : restore ? "tpchatbot:restore:v1|"+recovery : "tpchatbot:register:v2";
   const nonce = crypto.randomUUID().replaceAll("-", "");
   const issued = Date.now();
   const html = `<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${restore?"停服恢复":"一次性安装助手"} · TPChatbot</title>
+<title>${newBot?"一次性换机助手":restore?"停服恢复":"一次性安装助手"} · TPChatbot</title>
 <style nonce="${nonce}">
 *{box-sizing:border-box}body{margin:0;color:#152e3b;background:#eff5f5;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
 main{max-width:580px;margin:8vh auto;padding:20px}header{display:flex;gap:10px;align-items:center;font-weight:700;letter-spacing:.04em;color:#08675d}
@@ -55,12 +56,12 @@ button:disabled{opacity:.7;cursor:default}#result:empty{display:none}#result{pad
 #result.good{background:#e9f8ef;color:#12543a}
 </style></head><body><main>
 <header><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#006b60"/><path d="M7 9h22v15H17l-6 5v-5H7z" fill="white"/><path d="M12 14h12M12 19h8" stroke="#006b60" stroke-width="2"/></svg>TPChatbot</header>
-<section><h1>${restore?"恢复 TPChatbot 服务":"一次性注册 Telegram Webhook"}</h1>
-<p>请核对下方地址属于你的正式 Worker。${restore?"恢复将重新注册 Webhook，丢弃停服期间的所有待处理更新，保留用户资料和话题映射。":"注册会替换此机器人的原有 Webhook，并保留待处理的更新。"}</p>
+<section><h1>${newBot?"更换 TPChatbot 机器人":restore?"恢复 TPChatbot 服务":"一次性注册 Telegram Webhook"}</h1>
+<p>请核对下方地址属于你的正式 Worker。${newBot?"请核对新机器人 ID 为 "+newBot+"。更换将丢弃积压更新，保留封禁，隔离旧话题并要求重新验证。注册新机器人后不可通过旧恢复页回退。":restore?"恢复将重新注册 Webhook，丢弃停服期间的所有待处理更新，保留用户资料和话题映射。":"注册会替换此机器人的原有 Webhook，并保留待处理的更新。"}</p>
 <label for="target">接收地址</label><code id="target">${target}</code>
 <label for="secret">${credential}</label>
 <input type="password" id="secret" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="粘贴${restore?credential:"部署时设置的 SETUP_SECRET"}">
-<small>页面有效期 60 秒，过期请刷新。请勿输入 Bot Token 或消息密钥。${restore?"恢复码在成功后失效。":"注册成功后入口自动关闭。"}</small>
+<small>页面有效期 60 秒，过期请刷新。请勿输入 Bot Token 或消息密钥。${newBot?"换机成功后该凭据失效。":restore?"恢复码在成功后失效。":"注册成功后入口自动关闭。"}</small>
 <button type="button" id="register" disabled>一键${action}</button>
 <noscript>请开启 JavaScript 后刷新页面。</noscript>
 <p id="result" role="status" aria-live="polite"></p></section>
@@ -97,7 +98,7 @@ button.onclick = async () => {
     if (response.ok) {
       result.className = "good";
       field.disabled = true;
-      button.textContent = "${restore?"已恢复服务":"注册成功"}";
+      button.textContent = "${newBot?"已更换机器人":restore?"已恢复服务":"注册成功"}";
       return;
     }
   } catch {
@@ -264,8 +265,11 @@ async function install(bot,request) {
 // The random path identifies one stop. The separately delivered code never
 // appears in the URL, HTML, SQLite or browser request. No GET touches storage.
 const hex=buffer=>Array.from(new Uint8Array(buffer),b=>b.toString(16).padStart(2,"0")).join("");
+export async function digestOf(value) {
+  return hex(await crypto.subtle.digest("SHA-256",encoder.encode(value)));
+}
 export async function setupDigest(env) {
-  return env.SETUP_SECRET ? hex(await crypto.subtle.digest("SHA-256",encoder.encode(env.SETUP_SECRET))) : "";
+  return env.SETUP_SECRET ? digestOf(env.SETUP_SECRET) : "";
 }
 export async function recoveryCode(env,target,id) {
   const key=await crypto.subtle.importKey("raw",encoder.encode(env.WEBHOOK_SECRET),
@@ -273,19 +277,25 @@ export async function recoveryCode(env,target,id) {
   return hex(await crypto.subtle.sign("HMAC",key,
     encoder.encode("tpchatbot:recovery-key:v1|"+target+"|"+id))).slice(0,32);
 }
+const migrationPurpose=(id,botId)=>"tpchatbot:migrate:v1|"+id+"|"+botId;
 const recoveryPath=/^\/restore\/(owner|[0-9a-f]{32})$/;
 async function checkRecovery(request,env,url) {
-  const id=recoveryPath.exec(url.pathname)?.[1];
+  const migration=/^\/migrate\/([0-9a-f]{32})$/.exec(url.pathname);
+  const id=migration?.[1] || recoveryPath.exec(url.pathname)?.[1];
+  const newBot=migration ? env.BOT_TOKEN.split(":")[0] : "";
+  if(migration && (!enabled(env) || env.LEGACY_MODE!=="fresh" || !/^[1-9]\d{0,15}$/.test(newBot) ||
+    !Number.isSafeInteger(Number(newBot)) || !/^[0-9a-f]{32}$/.test(env.WEBHOOK_SECRET))) return closed();
   if(!id || (id==="owner" && !enabled(env))) return closed();
   const target=destination(url,env);
   if(!target || url.search) return reply("请使用正式 HTTPS 恢复地址，不附加参数。",400);
-  if(request.method==="GET") return page(target,id);
+  if(request.method==="GET") return page(target,id,newBot);
   if(request.method!=="POST") return reply("Method not allowed",405);
   if(request.headers.get("Origin")!==url.origin) return reply("来源不匹配。",403);
-  const secret=id==="owner" ? env.SETUP_SECRET : await recoveryCode(env,target,id);
-  if(!await authorized(request,secret,target,"tpchatbot:restore:v1|"+id) || !await emptyRequest(request))
+  const secret=migration || id==="owner" ? env.SETUP_SECRET : await recoveryCode(env,target,id);
+  const purpose=migration ? migrationPurpose(id,newBot) : "tpchatbot:restore:v1|"+id;
+  if(!await authorized(request,secret,target,purpose) || !await emptyRequest(request))
     return reply("恢复凭据无效或页面已过期。请刷新并重新核对。",403);
-  return {id,target,issued:Number(request.headers.get("X-Setup-Time"))};
+  return {id,target,newBot,issued:Number(request.headers.get("X-Setup-Time"))};
 }
 export async function recoveryPage(request,url,env,ready) {
   if(!ready) return unavailable();
@@ -309,10 +319,15 @@ export async function restore(bot,request) {
   const checked=await checkRecovery(request,env,url);
   if(checked instanceof Response) return checked;
   const {id,target,issued}=checked;
+  if(checked.newBot) {
+    const [message,status]=await migrate(bot,checked,await setupDigest(env),await digestOf(env.WEBHOOK_SECRET));
+    return reply(message+(status===200?cleanupNotice:""),status);
+  }
   const owner=id==="owner";
   const digest=owner ? await setupDigest(env) : "";
   const now=bot.now();
   const offline=db.service.offline;
+  if(offline?.migration?.started) return closed();
   if(!offline || (owner ? digest===offline.setup : id!==offline.id || target!==offline.target))
     return closed();
   if(!owner && !env.ADMIN_IDS.split(",").includes(String(offline.uid)))
@@ -323,7 +338,7 @@ export async function restore(bot,request) {
   // grant admission or cause the same proof to issue a second setWebhook.
   const claim=db.tx(m=>{
     const stop=m.service?.offline;
-    if(stop?.id!==offline.id) return closed();
+    if(stop?.id!==offline.id || stop.migration?.started || stop.next>now) return closed();
     if(owner && db.run("SELECT 1 FROM used_setup_keys WHERE digest=?",digest)) return closed();
     const count=owner?3:4;
     if(m.api+count>LIMITS.api || m.write>LIMITS.writes-32 || m.read>LIMITS.reads-64) return unavailable();
@@ -359,6 +374,17 @@ export async function restore(bot,request) {
     if(!current.ok || typeof current.result?.url!=="string") return failed(current);
     if(current.result.url && current.result.url!==target)
       return reply("已存在其他 Webhook，未覆盖。请先核对机器人及正式域名。",409);
+    // Re-registering the old bot can succeed even when its response is lost.
+    // Revoke the switch before that external write so both bots cannot go live.
+    if(offline.migration) {
+      db.serviceCache=db.tx(m=>{
+        const state=m.service,stop=state.offline;
+        if(stop?.id!==offline.id || stop.issued!==issued || stop.migration?.started)
+          throw Error("restore changed");
+        delete stop.migration;
+        return state;
+      });
+    }
     const result=await call("setWebhook",{url:target,secret_token:env.WEBHOOK_SECRET,
       allowed_updates:["message","callback_query"],drop_pending_updates:true,max_connections:4});
     if(!result.ok || result.result!==true) return failed(result);

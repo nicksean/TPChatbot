@@ -38,12 +38,12 @@ function normalize(u, env) {
   const mid = m.message_id, uid = actor.id;
   const sent = id(m.date) ? m.date : undefined;
   if (q) {
-    const stop=typeof q.data==="string" && /^sd:([yn]):([0-9a-f]{32})$/.exec(q.data);
+    const stop=typeof q.data==="string" && /^(sd|mg):([yn]):([0-9a-f]{32})$/.exec(q.data);
     if(stop) {
       if(!priv || !env.ADMIN_IDS.split(",").includes(String(uid)) ||
          m.from?.id!==Number(env.BOT_TOKEN.split(":")[0]) || typeof q.id!=="string" ||
          !/^[\w-]{1,128}$/.test(q.id)) return;
-      return {type:"admin",cmd:"/shutdown",uid,mid,cb:q.id,action:stop[1],nonce:stop[2]};
+      return {type:"admin",cmd:stop[1]==="mg"?"/migrate":"/shutdown",uid,mid,cb:q.id,action:stop[2],nonce:stop[3]};
     }
     const match = typeof q.data === "string" && /^v:([0-9a-f]{32}):([0-3])$/.exec(q.data);
     if (m.has_protected_content || !priv || !match || typeof q.id !== "string" || !/^[\w-]{1,128}$/.test(q.id) ||
@@ -69,9 +69,21 @@ function normalize(u, env) {
   if (cmd && (m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
       m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot)) return;
   if (thread !== 0 && !id(thread)) return;
+  const migration=/^\/migrate(?: ([1-9]\d{0,15}))?$/.exec(text);
+  if(migration) {
+    const nextBot=migration[1] ? Number(migration[1]) : null;
+    if(thread>1 || env.LEGACY_MODE!=="fresh" ||
+       (nextBot!==null && (!id(nextBot) || nextBot===Number(env.BOT_TOKEN.split(":")[0])))) return;
+    return {type:"admin",uid,mid,sent,cmd:"/migrate",nextBot};
+  }
   if (cmd==="/shutdown" || cmd==="/usage" || pause || cmd==="/resume" || cmd==="/status") {
     if(thread>1) return;
     return {type:"admin",uid,mid,sent,cmd,minutes:pause ? Number(pause[1]||0) : undefined};
+  }
+  const unban=/^\/unban ([1-9]\d{0,15})$/.exec(text);
+  if(unban) {
+    if(thread>1 || !id(Number(unban[1]))) return;
+    return {type:"admin",uid,mid,sent,cmd:"/unban",inherited:Number(unban[1])};
   }
   if (recovery) {
     if (thread > 1 || !id(Number(recovery[1]))) return;
@@ -86,7 +98,7 @@ function normalize(u, env) {
 
 export async function webhook(request, env) {
   const url = new URL(request.url);
-  if (url.pathname.startsWith("/restore/")) return recoveryPage(request,url,env,configured(env));
+  if (url.pathname.startsWith("/restore/") || url.pathname.startsWith("/migrate/")) return recoveryPage(request,url,env,configured(env));
   if (url.pathname === "/setup" || (url.pathname === "/" && request.method === "GET")) {
     return setup(request, url, env, configured(env));
   }
@@ -114,14 +126,15 @@ export async function webhook(request, env) {
   if (!Number.isSafeInteger(u?.update_id) || u.update_id < 0 || (u.message && u.callback_query)) return reject(400);
   const item = normalize(u, env);
   if (!item) return ok();
-  if(item.cmd==="/shutdown") {
+  if(item.cmd==="/shutdown" || item.cmd==="/migrate") {
     item.target=destination(url,env);
     if(!item.target || url.search) return ok();
   }
   try {
     let cache=recent.get(env);
-    if(!cache) {
-      cache={ids:new Map(),buckets:new Map(),until:0};
+    const botId=env.BOT_TOKEN.split(":")[0];
+    if(cache?.botId!==botId) {
+      cache={botId,ids:new Map(),buckets:new Map(),until:0};
       recent.set(env,cache);
     }
     const now=Date.now();
@@ -133,7 +146,7 @@ export async function webhook(request, env) {
     if(cache.until>now && !protectedCommand(item)) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
     const result=await stub.fetch("https://internal/accept", {method:"POST",
-      body:JSON.stringify({...item, update:u.update_id})});
+      body:JSON.stringify({...item,botId,update:u.update_id})});
     if(result.status===200) {
       if(protectedCommand(item)) cache.until=0;
       const wait=Number(result.headers.get("X-Bucket-Wait"));
@@ -201,7 +214,7 @@ export async function telegram(env, method, body) {
       return Number.isSafeInteger(seconds) && seconds>0 && seconds<=86400 ?
         {retry:seconds} : {unknown:true};
     }
-    return {missing: /(?:message thread|forum topic|thread|topic) (?:not found|deleted)/i.test(j.description || "")};
+    return {rejected:true,missing: /(?:message thread|forum topic|thread|topic) (?:not found|deleted)/i.test(j.description || "")};
   } catch { return {unknown:true}; }
   finally { clearTimeout(timer); }
 }

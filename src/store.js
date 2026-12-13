@@ -69,10 +69,11 @@ export class Store {
 
   // One serialized SQL accounting record per bot. Allow a reserve for draining and GC.
   // These are local circuit breakers; only the provider enforces account-wide quotas.
-  tx(fn,ingress=false) {
+  // Only migrate() may supply an old scope verified against the pending plan.
+  tx(fn,ingress=false,expectedScope=this.scope) {
     return this.ctx.storage.transactionSync(()=>{
       const cfg=this.run("SELECT * FROM config WHERE id=1");
-      if(cfg.scope!==this.scope) throw new Error("scope mismatch");
+      if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0});
       // Count earlier control admissions once when upgrading during a UTC day.
@@ -122,16 +123,19 @@ export class Store {
   }
 
   admit(x,inline,onWait) {
-    const sig=x.cb ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid;
-    if(this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig)) {
+    // Telegram may reuse update IDs and private message IDs on another bot.
+    const prefix=this.service.generation ? this.service.generation+"|" : "";
+    const sig=prefix+(x.cb ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid);
+    if(this.run("SELECT 1 FROM seen WHERE (update_id=? AND substr(sig,1,?)=?) OR sig=?",
+       x.update,prefix.length,prefix,sig)) {
       if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
       return "duplicate";
     }
     const maintenance=protectedCommand(x);
     return this.tx(m=>{
-      if(x.cmd==="/shutdown") {
+      if(x.cmd==="/shutdown" || x.cmd==="/migrate") {
         const prompt=m.shutdownRequest;
-        if(x.cb && (!prompt || prompt.uid!==x.uid || prompt.mid!==x.mid || prompt.nonce!==x.nonce ||
+        if(x.cb && (!prompt || (prompt.cmd||"/shutdown")!==x.cmd || prompt.uid!==x.uid || prompt.mid!==x.mid || prompt.nonce!==x.nonce ||
            prompt.target!==x.target || prompt.expires<=this.now())) return "limited";
         if(!x.cb && (x.mid<=(m.shutdownMid||0) || x.mid<=(m.service?.mid||0))) return "limited";
       }
@@ -149,7 +153,8 @@ export class Store {
         if(m.reserved>=LIMITS.reserve) throw new BudgetError(true);
         m.reserved++;
       } else m.received++;
-      this.run("INSERT INTO seen VALUES(?,?,?)",x.update,sig,this.now());
+      this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
+        x.update,sig,this.now());
       // Only handle synchronous work here, never jump over an older job.
       if(!m.pending && inline && inline(x)) {
         if(!m.pending) return "handled";
@@ -211,6 +216,13 @@ export class Store {
     if(!user || user.uid!==uid || !Array.isArray(user.pending) ||
        !user.albums || typeof user.albums!=="object" || Array.isArray(user.albums)) throw new InvalidUser();
     if((user.thread??null)!==row.thread) throw new InvalidUser();
+    // Keep the cutover independent of table size. Materialize a fresh
+    // identity only on save. Even recovery reads cannot use retired state.
+    const generation=this.service.generation;
+    if(generation && user.generation!==generation) {
+      row.retired=user.generation||0;
+      user={uid,thread:null,epoch:1,verified:0,closed:false,ban:!!user.ban,albums:{},pending:[],generation};
+    }
     this.loaded.set(user,row);
     // Invalidate old buffers lazily, without a table sweep or touching trust/ban.
     const epoch=this.service.epoch||0;
@@ -223,11 +235,24 @@ export class Store {
     }
     return user;
   }
+  inheritedBan(u) {
+    return u?.ban && !u.thread && this.loaded.get(u)?.retired!==undefined;
+  }
   lookup(thread) {
-    return this.run("SELECT uid FROM users WHERE thread=?",thread)?.uid;
+    const generation=this.service.generation;
+    if(!generation) return this.run("SELECT uid FROM users WHERE thread=?",thread)?.uid;
+    return this.run("SELECT uid FROM users WHERE thread=? AND json_extract(data,'$.generation')=?",thread,generation)?.uid;
+  }
+  threadTaken(thread) {
+    return !!this.run("SELECT 1 FROM users WHERE thread=?",thread) ||
+      (this.service.generation && !!this.run("SELECT 1 FROM retired_topics WHERE thread=?",thread));
   }
   save(u) {
     const original=this.loaded.get(u), now=this.now();
+    if(original?.retired!==undefined && original.thread) {
+      this.run("INSERT INTO retired_topics(thread,uid,generation) VALUES(?,?,?)",original.thread,u.uid,original.retired);
+    }
+    if(this.meter.service?.generation) u.generation=this.meter.service.generation;
     if(!original && !u.lastActive && this.meter.service?.epoch) u.serviceEpoch=this.meter.service.epoch;
     if(original && original.thread===(u.thread??null)) {
       // Only unlinked accounts expire. Avoid updating the unique thread index
@@ -266,7 +291,15 @@ export class Store {
           m.sweep=row.uid;
           let u;
           try { u=JSON.parse(row.data); } catch { continue; }
-          if(!u || u.uid!==row.uid || u.thread || u.ban || u.closed || u.creating ||
+          if(!u || u.uid!==row.uid || u.thread || u.ban) continue;
+          if(m.service?.generation && u.generation!==m.service.generation) {
+            if(u.lastActive && u.lastActive<=now-30*DAY) {
+              this.run("DELETE FROM users WHERE uid=? AND thread IS NULL",row.uid);
+              if(++removed===24) break;
+            }
+            continue;
+          }
+          if(u.closed || u.creating ||
              u.verified==="trusted" || u.verified>now || u.blockedUntil>now ||
              u.cooldown>now || u.challenge?.until>now) continue;
           if(!u.lastActive) { u.lastActive=now; this.save(u); continue; }
