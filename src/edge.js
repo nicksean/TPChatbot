@@ -1,3 +1,4 @@
+import {MEDIA,isMedia,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import { rejection, validGroup, validAdmins } from "./issues.js";
 import { protectedCommand } from "./service.js";
 import { setup, recoveryPage, destination } from "./setup.js";
@@ -70,8 +71,9 @@ function normalize(u, env, cache) {
   const text = typeof m.text === "string" ? m.text.trim() : "";
   const group = m.media_group_id ?? "";
   if (typeof group !== "string" || !/^[\w-]{0,128}$/.test(group)) return;
-  const content = text || ["photo","video","voice","audio","document","animation","sticker",
-    "video_note","contact","location","venue","poll","dice"].some(k => m[k]);
+  const attachment=m.photo || m.video || m.voice || m.audio || m.document || m.animation ||
+    m.sticker || m.video_note || m.live_photo;
+  const content=text || attachment || m.contact || m.location || m.venue || m.poll || m.dice;
   const help=text==="/" || text==="/help";
   const probe=priv && /^\/diagnose(?: ([1-9]\d{0,15}))?$/.exec(text);
   const indirect=m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
@@ -83,7 +85,7 @@ function normalize(u, env, cache) {
   }
   if (priv) {
     if (!content || (text.startsWith("/") && text !== "/start")) return;
-    return {type:"private",uid,mid,sent,group,start:text === "/start"};
+    return {type:"private",uid,mid,sent,group,media:attachment || group ? true : undefined,start:text === "/start"};
   }
   if (!cache.admins.has(String(uid))) return;
   const thread = m.message_thread_id ?? 0;
@@ -161,18 +163,24 @@ export async function webhook(request, env) {
     const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
     if((item.type==="private" || item.type==="answer") && cache.buckets.get("mute:"+item.uid)>now) return ok();
     if(bucket && cache.buckets.get(bucket)>now) return ok();
+    if(mediaBlock(cache.buckets,item,now)) return ok();
     if(cache.until>now && !protectedCommand(item)) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
     const result=await stub.fetch("https://internal/accept", {method:"POST",
       body:JSON.stringify({...item,botId,update:u.update_id})});
     if(result.status===200) {
       if(protectedCommand(item)) cache.until=0;
+      if(isMedia(item)) {
+        const scope=result.headers.get("X-Media-Block"),ms=Number(result.headers.get("X-Media-Wait"));
+        const daily=scope==="all" || scope==="user";
+        if((daily || scope===(item.group?"group":"item")) &&
+           ms>0 && ms<=(daily?86400000:MEDIA.period) && now+ms>Date.now())
+          cacheBlock(cache.buckets,blockKey(item,scope),now+ms);
+      }
       const wait=Number(result.headers.get("X-Bucket-Wait"));
       const muted=wait>60000 && (item.type==="private" || item.type==="answer");
-      if(bucket && wait>0 && wait<=(muted?600000:60000) && now+wait>Date.now()) {
-        if(cache.buckets.size>=512) cache.buckets.delete(cache.buckets.keys().next().value);
-        cache.buckets.set(muted?"mute:"+item.uid:bucket,now+wait);
-      }
+      if(bucket && wait>0 && wait<=(muted?MEDIA.mute:60000) && now+wait>Date.now())
+        cacheBlock(cache.buckets,muted?"mute:"+item.uid:bucket,now+wait);
       if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
       cache.ids.set(u.update_id,Date.now()+60000);
       if(item.type!=="admin" && result.headers.get("content-type")?.includes("application/json"))

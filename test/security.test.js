@@ -2191,3 +2191,266 @@ test("first ordinary message after resume persists the cleared buffers before fa
   assert.equal(raw.serviceEpoch,h.db.service.epoch);
   assert.deepEqual(raw.pending,[]);assert.deepEqual(raw.albums,{});
 });
+
+function attachment(h,uid,mid,group="",type="photo") {
+  const msg=h.pm(uid,mid,group,"");
+  const file={file_id:"private-file-secret",file_name:"personal.jpg"};
+  msg.message[type]=type==="photo"?[file]:file;
+  msg.message.caption="private-caption";
+  return msg;
+}
+
+test("concurrent ten-item album uses one task, two user saves, sorted IDs, no late alarm or raw media",async()=>{
+  const h=rig();h.seed(11,81);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  let inserted=0,users=0,configs=0;
+  sql.exec=(s,...args)=>{
+    if(s.startsWith("INSERT INTO tasks")) inserted++;
+    if(s.startsWith("UPDATE users")) users++;
+    if(s.startsWith("UPDATE config")) configs++;
+    assert.doesNotMatch(JSON.stringify(args),/private-caption|private-file-secret|personal.jpg/);
+    return exec(s,...args);
+  };
+  const events=[9,3,7,5,4,1,2,8,6,10].map(id=>attachment(h,11,id,"same"));
+  const results=await Promise.all([...events,events[4],attachment(h,11,7,"same")].map(e=>h.request(e)));
+  assert.ok(results.every(code=>code===200));await h.pump();
+  assert.equal(inserted,1);assert.equal(users,2);assert.ok(configs<=13);
+  assert.equal(config(h).media,10);assert.equal(config(h).mediaGroups,1);
+  assert.equal(config(h).received,10);
+  assert.equal(h.count("forwardMessages"),1);
+  assert.deepEqual(h.calls[0].message_ids,[1,2,3,4,5,6,7,8,9,10]);
+  assert.equal(await h.ctx.storage.getAlarm(),null);assert.equal(h.db.next(),undefined);
+  assert.deepEqual(h.db.user(11).albums,{});
+  h.restart();h.advance(2500);await h.pump();assert.equal(h.calls.length,1);
+});
+
+test("two users sharing a media group stay isolated through restart, duplicates and missing alarm repair",async()=>{
+  const h=rig();h.seed(11,81);h.seed(12,82);
+  await h.send(attachment(h,11,3,"same"));
+  await h.send(attachment(h,12,4,"same"));
+  const due=h.db.due();
+  await h.ctx.storage.deleteAlarm();h.restart();h.advance(500);
+  await h.send(attachment(h,11,1,"same"));
+  assert.equal(await h.ctx.storage.getAlarm(),due);
+  await h.send(attachment(h,12,2,"same"));
+  await h.send(attachment(h,12,2,"same"));
+  h.restart();h.advance(1500);await h.pump();
+  assert.deepEqual(h.calls.map(c=>[c.from_chat_id,c.message_thread_id,c.message_ids]),[[11,81,[1,3]],[12,82,[2,4]]]);
+  assert.equal(config(h).media,4);assert.equal(config(h).mediaGroups,2);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("album append and final promotion roll back together with charges and dedup on commit failure",async()=>{
+  const h=rig();h.seed(11,81);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  await h.send(attachment(h,11,1,"a"));
+  for(let i=2;i<=10;i++) {
+    const msg=attachment(h,11,i,"a");
+    if(i===2 || i===10) {
+      sql.exec=(s,...args)=>{if(s.startsWith("UPDATE config")) throw Error("rollback");return exec(s,...args);};
+      assert.equal(await h.request(msg),503);
+      sql.exec=exec;h.restart();
+      assert.equal(config(h).media,i-1);
+      assert.equal(JSON.parse(h.db.next().data).ids.length,i-1);
+      assert.equal(JSON.parse(h.db.next().data).type,"flush");
+    }
+    assert.equal(await h.send(msg),200);
+  }
+  assert.equal(h.count("forwardMessages"),1);assert.equal(config(h).media,10);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("429 on full album preserves the same durable send through restart with no leftover flush",async()=>{
+  const h=rig();h.seed(11,81);
+  h.override=m=>m==="forwardMessages" && h.count(m)===1?{retry:6}:null;
+  for(let i=1;i<=10;i++) await h.send(attachment(h,11,i,"a"));
+  assert.equal(config(h).pending,1);assert.equal(JSON.parse(h.db.next().data).type,"send");
+  assert.equal(await h.ctx.storage.getAlarm(),h.now()+6000);
+  h.restart();h.advance(5999);await h.pump();assert.equal(h.calls.length,1);
+  h.advance(1);await h.pump();assert.equal(h.calls.length,2);
+  assert.deepEqual(h.calls[0].message_ids,h.calls[1].message_ids);
+  assert.equal(config(h).media,10);assert.equal(config(h).pending,0);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("old user-side album buffer is still delivered by its original deadline",async()=>{
+  const h=rig();h.seed(11,81);
+  const k=JSON.stringify([11,0,0,"old",1]);
+  h.db.tx(()=>{
+    const u=h.db.user(11);
+    u.albums[k]={ids:[11,8],until:h.now()+2000};h.db.save(u);
+    h.db.push({type:"flush",uid:11,actor:0,thread:81,epoch:1,k},2000);
+  });
+  h.restart();await h.send(attachment(h,11,10,"old"));
+  h.advance(2000);await h.pump();
+  assert.deepEqual(h.calls[0].message_ids,[8,10,11]);assert.equal(config(h).pending,0);
+});
+
+test("pre-verification release bounds two waiting private albums without losing prior items",async()=>{
+  const h=rig();
+  for(let i=1;i<=3;i++) {
+    await h.send(attachment(h,11,i,"g"+i));
+    h.advance(10000);
+  }
+  await h.send(h.answer(11,h.db.user(11).challenge));
+  assert.equal(Object.keys(h.db.user(11).albums).length,2);
+  assert.equal(h.count("forwardMessage"),1);
+  h.advance(2000);await h.pump();
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[1,2,3]);
+});
+
+test("album strikes are per distinct group, cached at edge and persisted for fifteen minutes",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  await h.send(attachment(h,11,1,"first"));h.advance(2100);await h.pump();
+  await h.send(attachment(h,11,2,"fast"));
+  const calls=h.stubCalls;
+  for(let i=3;i<=11;i++) await h.send(attachment(h,11,i,"fast"));
+  assert.equal(h.stubCalls,calls);assert.equal(h.db.quiet(11),false);
+  const ops=h.db.operations;
+  const cold=async msg=>webhook(new Request(origin+"/webhook",{method:"POST",
+    headers:{"Content-Type":"application/json","X-Telegram-Bot-Api-Secret-Token":h.env.WEBHOOK_SECRET},
+    body:JSON.stringify(msg)}),{...h.env});
+  assert.equal((await cold(attachment(h,11,12,"fast"))).status,200);
+  assert.equal(h.db.operations,ops);
+  await h.send(attachment(h,11,13,"again"));await h.send(attachment(h,11,14,"third"));
+  assert.equal(h.db.quiet(11),true);assert.equal(config(h).media,1);
+  const count=h.stubCalls;
+  await h.send(h.pm(11,15));await h.send(attachment(h,11,16));
+  assert.equal(h.stubCalls,count);
+  await h.send(attachment(h,12,2,"fast"));
+  assert.equal(config(h).media,2);assert.equal(config(h).mediaGroups,2);
+  h.restart();h.advance(899999);
+  assert.equal((await cold(attachment(h,11,17))).headers.get("content-type")?.includes("json")||false,false);
+  assert.equal(config(h).media,2);
+  h.advance(1);await h.send(attachment(h,11,18));assert.equal(config(h).media,3);
+  assert.equal(h.db.user(11).ban,false);assert.equal(h.count("sendMessage"),0);
+});
+
+test("three distinct single-media strikes mute once, repeated rejected updates do not stack",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.send(attachment(h,11,1));
+  for(let i=0;i<8;i++) await h.send(attachment(h,11,2));
+  assert.equal(h.stubCalls,2);
+  await h.send(attachment(h,11,3));assert.equal(h.db.quiet(11),false);
+  await h.send(attachment(h,11,4));assert.ok(h.db.quiet(11));
+  const n=h.stubCalls;
+  await h.send(attachment(h,11,5));assert.equal(h.stubCalls,n);
+  assert.equal(h.calls.length,1);assert.equal(config(h).received,1);
+});
+
+test("all private attachment types count once and usage separates inbound albums from staff replies",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  let mid=1;
+  for(const type of ["photo","video","document","voice","sticker","audio","animation","video_note","live_photo"]) {
+    await h.send(attachment(h,11,mid++,"",type));
+    h.advance(2000);
+  }
+  const bad=attachment(h,11,mid++);
+  bad.message.has_protected_content=true;
+  const before=h.stubCalls;
+  await h.send(bad);await h.request(attachment(h,11,mid++),{auth:"wrong"});
+  assert.equal(h.stubCalls,before);
+  await h.send(attachment(h,11,mid++,"x"));await h.send(attachment(h,11,mid++,"x"));
+  h.advance(2000);await h.pump();
+  await h.send(h.admin(81,"photo",33,"x"));await h.send(h.admin(81,"photo",33,"x"));
+  h.advance(2000);await h.pump();await h.send(h.admin(0,"/usage"));
+  assert.equal(h.count("copyMessages"),1);
+  assert.match(h.calls.at(-1).text,/私聊媒体 11 \/ 800 项，含相册 1 组/);
+  assert.equal(config(h).media,11);assert.equal(config(h).mediaGroups,1);
+});
+
+test("three album starts per rolling minute, two second merge cutoff, independent item quota",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  const first=h.now();
+  for(const [i,delay] of [[1,0],[2,10000],[3,20000],[4,30000]]) {
+    h.advance(first+delay-h.now());await h.pump();
+    await h.send(attachment(h,11,i,"g"+i));
+  }
+  assert.equal(config(h).mediaGroups,3);
+  h.advance(30000);h.restart();
+  await h.send(attachment(h,11,5,"next"));
+  assert.equal(config(h).mediaGroups,4);
+  h.advance(1999);await h.send(attachment(h,11,6,"next"));
+  h.advance(1);await h.send(attachment(h,11,7,"next"));
+  assert.equal(config(h).media,5);
+  assert.deepEqual(h.calls.at(-1).message_ids,[5,6]);
+  for(let i=0;i<3;i++) {
+    for(let j=0;j<10;j++) await h.send(attachment(h,12,10*i+j+1,"a"+i));
+    h.advance(10000);
+  }
+  assert.equal(config(h).media,35);
+  h.restart();await h.send(attachment(h,12,31));
+  assert.equal(config(h).media,35);assert.equal(h.db.quiet(12),false);
+  await h.send(h.pm(12,32));
+  assert.equal(h.calls.at(-1).message_id,32);
+  h.advance(30000);await h.send(attachment(h,12,33));assert.equal(config(h).media,36);
+});
+
+test("per-user daily limit blocks only this user's media through UTC reset, without muting text",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  for(let n=0;n<10;n++) {
+    for(let i=1;i<=10;i++) await h.send(attachment(h,11,n*10+i,"g"+n));
+    h.advance(21000);
+  }
+  assert.equal(config(h).media,100);assert.equal(h.count("forwardMessages"),10);
+  const count=h.stubCalls;
+  for(let i=101;i<=110;i++) await h.send(attachment(h,11,i));
+  assert.equal(h.stubCalls,count);assert.equal(h.db.quiet(11),false);
+  h.restart();
+  await h.send(h.pm(11,111));await h.send(attachment(h,12,1));
+  assert.equal(h.count("forwardMessage"),2);assert.equal(config(h).media,101);
+  const denied=await h.bot.accept({uid:11,mid:112,update:500,type:"private",media:true});
+  assert.equal(denied.headers.get("X-Media-Block"),"user");
+  h.advance(DAY-h.now()%DAY);
+  await h.send(attachment(h,11,113));assert.equal(config(h).media,1);
+  assert.equal(config(h).mediaGroups,0);
+});
+
+test("global media cap holds across concurrent requests, protects text and controls and resets at UTC midnight",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  h.db.tx(m=>m.media=799);
+  await Promise.all([h.request(attachment(h,11,1)),h.request(attachment(h,12,1))]);
+  await h.pump();
+  assert.equal(config(h).media,800);assert.equal(h.count("forwardMessage"),1);
+  const calls=h.stubCalls;
+  for(let i=20;i<40;i++) await h.request(attachment(h,i,1,"different"+i));
+  assert.equal(h.stubCalls,calls);
+  h.advance(2500);
+  await h.send(h.pm(11,2));await h.send(h.admin(81,"photo",33,"staff"));
+  await h.send(h.admin(81,"photo",33,"staff"));
+  h.advance(2000);await h.pump();
+  assert.equal(h.count("copyMessages"),1);assert.equal(h.count("forwardMessage"),2);
+  await h.send(h.admin(0,"/usage"));
+  assert.match(h.calls.at(-1).text,/私聊媒体 800 \/ 800/);
+  await h.send(h.admin(82,"/ban"));assert.ok(h.db.user(12).ban);
+  h.restart();
+  const result=await h.bot.accept({uid:15,mid:1,update:500,type:"private",media:true});
+  assert.equal(result.headers.get("X-Media-Block"),"all");
+  h.advance(DAY-h.now()%DAY);
+  await h.send(attachment(h,11,3));assert.equal(config(h).media,1);
+});
+
+test("global quota denial is never cached on rollback, even at the last available slot",async()=>{
+  const h=rig();h.seed(11,81);h.db.tx(m=>m.media=799);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  sql.exec=(s,...args)=>{if(s.startsWith("UPDATE config")) throw Error("rollback");return exec(s,...args);};
+  const last=attachment(h,11,1);
+  assert.equal(await h.request(last),503);sql.exec=exec;
+  assert.equal(config(h).media,799);
+  await h.send(last);assert.equal(config(h).media,800);
+  assert.equal(h.count("forwardMessage"),1);
+});
+
+test("full admin album rechecks live role before delivery and clears its timer on denial",async t=>{
+  const h=rig();t.mock.method(console,"warn",()=>{});h.seed(11,81);
+  h.override=(method,body)=>{
+    if(method==="getChatMember" && h.count(method)===10) {
+      h.roles.delete(33);
+      return {ok:true,result:{user:{id:33},status:"administrator"}};
+    }
+  };
+  for(let i=0;i<10;i++) await h.send(h.admin(81,"item",33,"staff"));
+  assert.equal(h.count("getChatMember"),11);assert.equal(h.count("copyMessages"),0);
+  assert.equal(config(h).pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  assert.deepEqual(h.failures(),["denied"]);
+});

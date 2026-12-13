@@ -1,3 +1,4 @@
+import {MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
 import {shutdown} from "./shutdown.js";
 import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
@@ -9,6 +10,9 @@ export {webhook} from "./edge.js";
 class OutboundBusy extends Error {}
 const response = status => new Response(null,{status});
 const waiting = ms => new Response(null,{headers:{"X-Bucket-Wait":String(ms)}});
+const blockedMedia = ({scope,ms}) => new Response(null,{headers:{
+  "X-Media-Block":scope,"X-Media-Wait":String(ms)
+}});
 // Work estimate, independent of network latency. Never interrupt a delivery in progress.
 const BATCH_SQL=128;
 export class Engine extends Logic {
@@ -25,7 +29,7 @@ export class Engine extends Logic {
   }
   // Serialize alarm changes. Always read the head after awaiting storage so
   // a concurrent admission cannot be stranded by a stale "queue empty" decision.
-  schedule(mode) {
+  schedule(mode,deadline=Infinity) {
     if(mode==="cover" && this.covering && this.covering===this.scheduling) return this.covering;
     const sync=async()=>{
       const storage=this.ctx.storage, prior=await storage.getAlarm(), now=this.now();
@@ -35,7 +39,7 @@ export class Engine extends Logic {
         if(prior===null || prior>at || prior<now+1000) await storage.setAlarm(at);
         return;
       }
-      if(mode==="repair" && prior!==null) return;
+      if(mode==="repair" && prior!==null && prior<=deadline) return;
       const due=this.db.due();
       if(due===undefined) {
         if(prior!==null) await storage.deleteAlarm();
@@ -106,6 +110,8 @@ export class Engine extends Logic {
         if(until>now) return waiting(until-now);
         if(until!==undefined) this.mutedUntil.delete(x.uid);
       }
+      const blocked=mediaBlock(this.mutedUntil,x,now);
+      if(blocked) return blockedMedia(blocked);
       if(business(x)) {
         if(paused(state,now)) return this.pauseResponse(x,now);
         // Telegram can deliver old updates after a manual or timed resume.
@@ -124,26 +130,34 @@ export class Engine extends Logic {
       if(!maintenance && !(this.pressureCheck>now) && this.db.sql.databaseSize>=LIMITS.pressure) {
         this.pressureCheck=this.gc=this.db.collect();
       }
-      let wait=0, muted=false;
-      const status=this.db.admit(x,item=>{
-        try { return this.inlinePrivate(item); }
+      let wait=0, muted=false, media;
+      const status=this.db.admit(x,(item,head)=>{
+        const before=this.db.meter.write;
+        try { return this.inlinePrivate(item,head); }
         catch(e) {
-          // A malformed stored identity must be isolated by the normal job handler.
-          if(e instanceof InvalidUser) return false;
+          // Quarantine malformed identities through the queue. Never keep
+          // a partial album mutation if inline handling already wrote data.
+          if(e instanceof InvalidUser && this.db.meter.write===before) return false;
           throw e;
         }
-      },(ms,flood)=>{wait=ms;muted=flood;});
-      const accepted=()=>wait ? waiting(wait) : response(200);
+      },(ms,flood)=>{wait=ms;muted=flood;},(scope,ms)=>{media={scope,ms};});
+      // Publish denials only after commit and successful alarm coverage.
+      const accepted=()=>{
+        if(media) cacheBlock(this.mutedUntil,blockKey(x,media.scope),now+media.ms);
+        return wait ? waiting(wait) : media ? blockedMedia(media) : response(200);
+      };
       if(status==="limited") {
         // Remember only committed automatic penalties. A miss always falls back to SQLite.
-        if(muted && wait>0 && wait<=600000) {
-          if(this.mutedUntil.size>=512) this.mutedUntil.delete(this.mutedUntil.keys().next().value);
-          this.mutedUntil.set(x.uid,now+wait);
-        }
+        if(muted && wait>0 && wait<=MEDIA.mute) cacheBlock(this.mutedUntil,x.uid,now+wait);
         return accepted();
       }
       if(status==="handled") {
         if(!this.gc || this.gc<=this.now()) this.gc=this.db.collect();
+        return accepted();
+      }
+      if(status.sleepUntil) {
+        // Only the task payload changed. Repair missing or late alarms on restart.
+        await this.schedule("repair",status.sleepUntil);
         return accepted();
       }
       if(status==="delayed") {
@@ -327,7 +341,7 @@ export class Engine extends Logic {
         db.finish(row);
         if(x.type==="private") {
           if(db.inheritedBan(u) || (u.lastActive && (u.ban || (u.cooldown>this.now() && !u.closed)))) return;
-          if(this.incoming(u,x)==="routed") return;
+          if(this.incoming(u,x)) return;
         } else if(x.type==="answer") {
           if(!this.answer(u,x)) return;
         } else this.manage(u,x);
@@ -353,12 +367,14 @@ export class Engine extends Logic {
     }
     if(x.type==="flush") {
       db.tx(()=>{
-        db.finish(row);
         const a=u?.albums[x.k];
-        if(!a || u.epoch!==x.epoch) return;
+        if(!a || u.epoch!==x.epoch || (a.task && a.task!==row.id)) return db.finish(row);
         delete u.albums[x.k];
         db.save(u);
-        db.push({...x,type:"send",ids:a.ids.sort((a,b)=>a-b)});
+        const ids=a.task?x.ids:a.ids;
+        if(!Array.isArray(ids) || !ids.length || ids.length>MEDIA.items ||
+           (a.task && a.private!==(x.actor===0))) return db.finish(row,"invalid");
+        db.sendAlbum(row.id,x,ids);
       });
       return;
     }
@@ -446,6 +462,7 @@ export class Engine extends Logic {
     return [
       "TPChatbot 用量 · "+date+" UTC",
       "业务更新 "+(today?m.received:0)+" / "+db.limits.updates,
+      "私聊媒体 "+(today?m.media||0:0)+" / "+MEDIA.daily+" 项，含相册 "+(today?m.mediaGroups||0:0)+" 组",
       "管理指令共用预留 "+(today?m.reserved||0:0)+" / "+LIMITS.reserve,
       "最近用户清理 · 扫描 "+(m.gcStats?.scanned||0)+"，移除 "+(m.gcStats?.removed||0),
       "停服和恢复提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,

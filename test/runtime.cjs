@@ -94,6 +94,7 @@ async function main() {
     for(let i=0;i<100&&!reports().length;i++) await wait(50);
     assert.equal(reports().length,1);
     assert.equal(reports()[0][1].chat_id,-100123);
+    assert.match(reports()[0][1].text,/私聊媒体 2 \/ 800 项，含相册 1 组/);
     assert.equal(calls.filter(([method])=>method==="getChatMember").length,1);
     console.log("PASS workerd: admin usage report, live role check and rate limit");
     const control=async(mid,text,expected)=>{

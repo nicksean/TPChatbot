@@ -1,5 +1,6 @@
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
+import {MEDIA} from "./media.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 export function question(draw=random) {
@@ -79,20 +80,21 @@ export class Logic {
     db.push({type:"quiz",uid:u.uid,token:u.challenge.token,question:q.question,opts});
   }
 
-  // Called inside admission only when there are no older tasks. Keep migration
-  // lookups and callback handling in the normal recoverable queue.
-  inlinePrivate(x) {
+  // Admission can merge an album while the queue sleeps. Keep migration
+  // lookups, callbacks and all work behind ready tasks on the recoverable queue.
+  inlinePrivate(x,head) {
     if(x.type!=="private" || this.env.LEGACY_MODE!=="fresh") return false;
     const u=this.db.user(x.uid);
     // Start new challenges only in the pump, after any storage backoff.
     if(u?.ban) return true;
     const now=this.now();
     if(!u || (!trusted(u,now) && !(u.challenge?.until>now))) return false;
-    if(this.incoming(u,x)!=="routed") this.db.save(u);
-    return true;
+    const result=this.incoming(u,x,head);
+    if(!result) this.db.save(u);
+    return result==="appended" ? result : true;
   }
 
-  incoming(u,x) {
+  incoming(u,x,head) {
     const db=this.db, now=this.now();
     if(u.ban) return;
     if(u.closed) {
@@ -115,9 +117,8 @@ export class Logic {
     if(!x.start) {
       // Avoid rebuilding an empty buffer and serializing an unchanged account.
       // Newly imported mappings and epoch resets must still be saved.
-      if(!x.group && !u.pending.length && !u.creating && trusted(u,now) && db.stableMapping(u)) {
-        this.route(u,x);
-        return "routed";
+      if(!u.pending.length && !u.creating && trusted(u,now) && db.stableMapping(u)) {
+        return this.route(u,x,0,head);
       }
       if(u.pending.length>=(trusted(u,now)?10:5)) {
         if(x.group && !trusted(u,now)) {
@@ -176,24 +177,52 @@ export class Logic {
 
   // Group identifiers are local to a source chat. Grouped messages are forwarded
   // by ID via Telegram's native batch methods; never reconstruct a file payload.
-  route(u,{mid,group},actor=0) {
+  route(u,{mid,group},actor=0,head) {
     const job={uid:u.uid,epoch:u.epoch,thread:u.thread,actor};
-    if(!group) return this.db.push({...job,type:"send",ids:[mid]});
+    const db=this.db;
+    if(!group) {
+      db.push({...job,type:"send",ids:[mid]});
+      return "routed";
+    }
     const k=JSON.stringify([actor?this.group:u.uid,actor?u.thread:0,actor,group,u.epoch]);
-    let album=u.albums[k];
+    const album=u.albums[k];
     if(!album) {
-      if(Object.keys(u.albums).length>=10) {
-        this.db.push({...job,type:"send",ids:[mid]});
-        return;
+      // Verification can release several older groups together. Flush the
+      // oldest private group before opening a third, without dropping its IDs.
+      const keys=Object.keys(u.albums);
+      let open=keys.length;
+      if(!actor && open>=MEDIA.pending) {
+        const priv=keys.filter(key=>u.albums[key].private);
+        if(priv.length>=MEDIA.pending) {
+          const oldest=priv[0], id=u.albums[oldest].task;
+          const buffered=db.album(id,u,oldest);
+          db.sendAlbum(id,buffered,buffered.ids);
+          delete u.albums[oldest];
+          open--;
+        }
       }
-      album=u.albums[k]={ids:[],until:this.now()+2000};
-      this.db.push({...job,type:"flush",k},2000);
+      if(open>=10) {
+        db.push({...job,type:"send",ids:[mid]});
+        return "routed";
+      }
+      const task=db.push({...job,type:"flush",k,ids:[mid]},MEDIA.window);
+      u.albums[k]={task,private:!actor};
+      return;
     }
-    if(!album.ids.includes(mid)) album.ids.push(mid);
-    if(album.ids.length===10) {
-      this.db.push({...job,type:"send",ids:album.ids.sort((a,b)=>a-b)});
+    // Pre-upgrade albums keep their original timeout and user-side IDs.
+    if(!album.task) {
+      if(!album.ids.includes(mid) && album.ids.length<MEDIA.items) album.ids.push(mid);
+      return;
+    }
+    const buffered=db.album(album.task,u,k,actor,head);
+    if(!buffered.ids.includes(mid)) buffered.ids.push(mid);
+    if(buffered.ids.length===MEDIA.items) {
+      db.sendAlbum(album.task,buffered,buffered.ids);
       delete u.albums[k];
+      return;
     }
+    db.run("UPDATE tasks SET data=? WHERE id=?",JSON.stringify(buffered),album.task);
+    return "appended";
   }
 
   canReply(u,x) {

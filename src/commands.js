@@ -5,7 +5,7 @@ const privateMenu=[
 ];
 const general=[
   ["status","General 查看接收状态，无参数"],
-  ["usage","General 查看用量，无参数"],
+  ["usage","General 查看用量和媒体额度，无参数"],
   ["pause","General 暂停，可加分钟数 1–525600，省略则不限时"],
   ["resume","General 恢复暂停，无参数"],
   ["shutdown","General 申请完全停服，需私聊确认，无参数"],

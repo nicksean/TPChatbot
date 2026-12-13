@@ -1,4 +1,5 @@
 import {failureCode,scopeIssue} from "./issues.js";
+import {MEDIA,admitMedia,isMedia} from "./media.js";
 import {protectedCommand} from "./service.js";
 export const DAY = 86400000;
 export const LIMITS = Object.freeze({
@@ -94,7 +95,7 @@ export class Store {
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
-      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0});
+      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
       delete m.controls;
@@ -155,24 +156,32 @@ export class Store {
     if(remaining>0) onWait?.(remaining,true);
     return remaining>0;
   }
-  allowPrivate(x,onWait) {
+  allowPrivate(x,onWait,onBlock) {
     const id="flood:"+x.uid,now=this.now();
+    const media=isMedia(x),m=this.meter;
+    const block=(scope,ms)=>onBlock?.(scope,ms??((m.day+1)*DAY-now));
+    if(media && m.media>=MEDIA.daily) { block("all"); return false; }
     const row=this.run("SELECT value,stamp FROM rates WHERE id=?",id);
     const v=row?JSON.parse(row.value):{hits:[],left:45};
     if(v.until>now) { onWait?.(v.until-now,true); return false; }
     // A rejected album should cost one strike, not ten.
-    if(v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update ||
-       (x.group && hit[3]===x.group && now-hit[2]<2000))) return false;
+    if(!media && v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update)) return false;
     if(v.hits.length) v.hits=v.hits.filter(hit=>now-hit[2]<10000);
-    const album=x.group && v.group===x.group && now-v.at<2000 && v.items<10;
+    const album=x.group && v.group===x.group && now-v.at<MEDIA.window && v.items<MEDIA.items;
     v.left=row?Math.min(45,v.left+Math.max(0,now-row.stamp)*45/60000):45;
-    const accepted=v.left>=1 && (v.at===undefined || now-v.at>=2000 || album);
+    const eligible=v.left>=1 && (v.at===undefined || now-v.at>=2000 || album);
+    const accepted=media ? admitMedia(v,m,x,now,eligible,block) : eligible;
+    // No write for a duplicate rejection or an exhausted personal budget.
+    if(accepted===null) return false;
     if(accepted) {
       v.left--;
       if(album) v.items++;
       else { v.at=now; v.group=x.group||""; v.items=1; }
+    } else if(v.until>now) {
+      v.hits=[];
+      onWait?.(v.until-now,true);
     } else {
-      v.hits.push([x.mid,x.update,now,x.group||""]);
+      v.hits.push([x.mid,x.update,now]);
       if(v.hits.length>=5) {
         v.until=now+600000;
         v.hits=[];
@@ -184,7 +193,7 @@ export class Store {
     return accepted;
   }
 
-  admit(x,inline,onWait) {
+  admit(x,inline,onWait,onBlock) {
     // Telegram may reuse update IDs and private message IDs on another bot.
     const prefix=this.service.generation ? this.service.generation+"|" : "";
     const sig=prefix+(x.cb ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid);
@@ -212,7 +221,7 @@ export class Store {
       if(maintenance) {
         if(!this.take("maintenance:"+x.uid,12,60000)) return "limited";
       } else if(x.type==="private") {
-        if(!this.allowPrivate(x,onWait)) return "limited";
+        if(!this.allowPrivate(x,onWait,onBlock)) return "limited";
       } else if((x.type==="answer" && this.quiet(x.uid,onWait)) ||
           !this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
       // Normal traffic cannot spend the reserve. Charge an eligible command
@@ -224,8 +233,12 @@ export class Store {
       } else m.received++;
       this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
         x.update,sig,this.now());
-      // Only handle synchronous work here, never jump over an older job.
-      if(!m.pending && inline && inline(x)) {
+      // No active/ready job may be overtaken. A sleeping album can absorb
+      // further private items in the same transaction as admission.
+      const head=x.type==="private" && x.group && m.pending ? this.next() : null;
+      const handled=(!m.pending || head?.due>this.now()) && inline && inline(x,head);
+      if(handled) {
+        if(handled==="appended" && head) return {sleepUntil:head.due};
         if(!m.pending) return "handled";
         if(x.group && this.due()>this.now()) return "delayed";
         return "queued";
@@ -242,6 +255,28 @@ export class Store {
     this.run("UPDATE tasks SET data=?,tries=0 WHERE id=?",encode(job),row.id);
     return true;
   }
+  // The user record links to a single durable buffer. Keep item IDs in
+  // the task so additional photos change neither the user nor the due index.
+  album(id,u,k,actor=0,head) {
+    const row=head?.id===id ? head : this.run("SELECT phase,data FROM tasks WHERE id=? AND due IS NOT NULL",id);
+    if(row?.phase!=="ready") throw new InvalidUser();
+    const job=JSON.parse(row.data);
+    if(job.type!=="flush" || job.k!==k || job.actor!==actor || job.uid!==u.uid || job.epoch!==u.epoch ||
+       job.thread!==u.thread || (job.serviceEpoch||0)!==(this.meter.service?.epoch||0) ||
+       !Array.isArray(job.ids) || !job.ids.length || job.ids.length>=MEDIA.items) throw new InvalidUser();
+    return job;
+  }
+  sendAlbum(id,job,ids) {
+    const data={...job,type:"send",ids:ids.sort((a,b)=>a-b)};
+    delete data.k;
+    if(this.meter.pending===1) {
+      this.run("UPDATE tasks SET data=?,due=?,tries=0 WHERE id=?",encode(data),this.now(),id);
+    } else {
+      // Keep existing moderation and other ready work ahead of this delivery.
+      this.finish({id});
+      this.push(data);
+    }
+  }
   push(data,delay=0) {
     const m=this.meter;
     if((m.pending||0)>=320) throw new QueueFull();
@@ -249,8 +284,8 @@ export class Store {
     m.pending=(m.pending||0)+1;
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
     const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
-    this.run("INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)",
-      due,now,encode(data));
+    const sql="INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)";
+    return this.run(data.type==="flush"?sql+" RETURNING id":sql,due,now,encode(data))?.id;
   }
   due() {
     return this.run("SELECT due FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1")?.due;
