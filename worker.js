@@ -19,7 +19,7 @@ export class BotState extends DurableObject {
   }
   async fetch(request) {
     if(request.url==="https://internal/maintenance" && request.method==="POST") {
-      this.engine.scheduledCleanup();
+      await this.engine.scheduledCleanup();
       return new Response(null,{status:204});
     }
     if (request.url==="https://internal/setup") return register(this.engine,request);

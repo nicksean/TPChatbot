@@ -1,3 +1,4 @@
+import {rejection} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
 import {protectedCommand} from "./service.js";
@@ -37,6 +38,8 @@ export class Store {
     this.outsideReads=0;
     this.operations=0;
     this.loaded=new WeakMap();
+    this.bans=new Map();
+    this.rejects=0;
     this.scope=env.BOT_TOKEN.split(":")[0]+":"+env.SUPERGROUP_ID+":"+env.LEGACY_MODE;
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, scope TEXT, usage TEXT)",
@@ -66,7 +69,9 @@ export class Store {
         }
         throw new Error("scope mismatch");
       }
-      this.serviceCache=JSON.parse(cfg.usage).service||{};
+      const usage=JSON.parse(cfg.usage);
+      this.checkAlarm=!!usage.pending;
+      this.serviceCache=usage.service||{};
     }
     return this.serviceCache;
   }
@@ -90,12 +95,13 @@ export class Store {
   // These are local circuit breakers; only the provider enforces account-wide quotas.
   // Explicit scopes are limited to setup, migration and diagnostic accounting.
   tx(fn,ingress=false,expectedScope=this.scope,preflight=false) {
-    let idle;
+    let idle,folded=0;
     const committed=this.ctx.storage.transactionSync(()=>{
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
-      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0});
+      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
+        rejectionsSent:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
       delete m.controls;
@@ -112,10 +118,13 @@ export class Store {
         if(!preflight) delete m.provisional;
         const result=fn(m);
         // Read-only rejection or maintenance check. Carry reads to the next tx.
-        if(m.write===beforeWrite && (result==="limited" || result===SKIP)) {
+        if(m.write===beforeWrite && (result==="limited" || result==="banned" || result===SKIP)) {
           this.outsideReads+=m.read-before;
           return result;
         }
+        // Fold denial telemetry into a normal commit, never write just to count a drop.
+        folded=this.rejectDay===day ? this.rejects : 0;
+        if(folded) m.mediaRejected=(m.mediaRejected||0)+folded;
         m.read++;
         m.write+=2;
         this.operations++;
@@ -126,6 +135,7 @@ export class Store {
       } finally { this.meter=null; }
     });
     // Hint only after commit. Alarm settlement always re-reads the actual queue.
+    this.rejects-=folded;
     this.idleHint=idle;
     return committed;
   }
@@ -135,7 +145,7 @@ export class Store {
     const now=this.now();
     // Shared counters change on many tasks. Store them in the
     // existing budget commit. Seed from old rates exactly once on upgrade.
-    const shared=key==="out" || key==="global" || key==="pauseOut";
+    const shared=key==="out" || key==="global" || key==="pauseOut" || key==="feedbackOut";
     const buckets=shared ? (this.meter.buckets??={}) : null;
     const r=buckets?.[key] ?? this.run("SELECT value,stamp FROM rates WHERE id=?",key);
     const left=r ? Math.min(capacity,r.value+Math.max(0,now-r.stamp)*capacity/period) : capacity;
@@ -156,31 +166,39 @@ export class Store {
     if(remaining>0) onWait?.(remaining,true);
     return remaining>0;
   }
-  allowPrivate(x,onWait,onBlock) {
+  noteReject(x,n=1) {
+    if(x && !isMedia(x)) return;
+    const day=Math.floor(this.now()/DAY);
+    if(this.rejectDay!==day) { this.rejectDay=day; this.rejects=0; }
+    this.rejects+=n;
+  }
+  // Only true admits an update. A reason identifies a fresh denial, null
+  // suppresses a duplicate or a penalty already in force.
+  allowPrivate(x,onWait,onBlock,u) {
     const id="flood:"+x.uid,now=this.now();
     const media=isMedia(x),m=this.meter;
-    const block=(scope,ms)=>onBlock?.(scope,ms??((m.day+1)*DAY-now));
-    if(media && m.media>=MEDIA.daily) { block("all"); return false; }
+    const block=(scope,ms,why)=>onBlock?.(scope,ms??((m.day+1)*DAY-now),why);
+    if(media && m.media>=MEDIA.daily) { block("all"); return "daily"; }
     const row=this.run("SELECT value,stamp FROM rates WHERE id=?",id);
     const v=row?JSON.parse(row.value):{hits:[],left:45};
-    if(v.until>now) { onWait?.(v.until-now,true); return false; }
+    if(v.until>now) { onWait?.(v.until-now,true); return null; }
     // A rejected album should cost one strike, not ten.
-    if(!media && v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update)) return false;
+    if(!media && v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update)) return null;
     if(v.hits.length) v.hits=v.hits.filter(hit=>now-hit[2]<10000);
-    const album=x.group && v.group===x.group && now-v.at<MEDIA.window && v.items<MEDIA.items;
+    const verified=u && (u.verified==="trusted" || u.verified>now) && !u.closed && !u.blockedUntil && !(u.cooldown>now);
+    const album=x.group && (verified || v.media?.groups?.some(g=>g[0]===x.group && now-g[1]<60000));
     v.left=row?Math.min(45,v.left+Math.max(0,now-row.stamp)*45/60000):45;
-    const eligible=v.left>=1 && (v.at===undefined || now-v.at>=2000 || album);
-    const accepted=media ? admitMedia(v,m,x,now,eligible,block) : eligible;
+    const eligible=v.left>=1 && (v.at===undefined || now-v.at>=1000 || album);
+    const accepted=media ? admitMedia(v,m,x,now,eligible,block,verified) : eligible;
     // No write for a duplicate rejection or an exhausted personal budget.
-    if(accepted===null) return false;
+    if(accepted===null) return null;
     if(accepted) {
       v.left--;
-      if(album) v.items++;
-      else { v.at=now; v.group=x.group||""; v.items=1; }
+      if(!album) v.at=now;
     } else if(v.until>now) {
       v.hits=[];
       onWait?.(v.until-now,true);
-    } else {
+    } else if(!media) {
       v.hits.push([x.mid,x.update,now]);
       if(v.hits.length>=5) {
         v.until=now+600000;
@@ -190,7 +208,7 @@ export class Store {
     }
     this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
       id,encode(v),now);
-    return accepted;
+    return accepted || (v.left<1 ? "tokens" : "pace");
   }
 
   admit(x,inline,onWait,onBlock) {
@@ -206,6 +224,13 @@ export class Store {
       return "duplicate";
     }
     const maintenance=protectedCommand(x);
+    let wait=0, muted=false, scope, reason;
+    const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
+    const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
+    const deny=kind=>{
+      const reply=rejection(this,x,kind,wait,scope,reason);
+      return reply ? {denied:kind,reply} : kind==="banned" ? "banned" : "limited";
+    };
     return this.tx(m=>{
       if(x.recipient && x.recipient!==m.botName) return "limited";
       if(x.cmd==="/shutdown" || x.cmd==="/migrate") {
@@ -214,6 +239,16 @@ export class Store {
            prompt.target!==x.target || prompt.expires<=this.now())) return "limited";
         if(!x.cb && (x.mid<=(m.shutdownMid||0) || x.mid<=(m.service?.mid||0))) return "limited";
       }
+      let user;
+      if(x.type==="private" || x.type==="answer") {
+        try { user=this.user(x.uid); }
+        catch(e) { if(!(e instanceof InvalidUser)) throw e; user=null; }
+        if(user?.ban) return deny("banned");
+        if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
+          wait=user.cooldown-this.now();
+          return deny("cooldown");
+        }
+      }
       if((m.pending||0)>=LIMITS.queue+(maintenance?8:0)) throw new BudgetError();
       if(m.api>=this.limits.api) throw new BudgetError(true);
       const limited=maintenance && intakeLimit(m,this.sql.databaseSize,this.limits);
@@ -221,7 +256,24 @@ export class Store {
       if(maintenance) {
         if(!this.take("maintenance:"+x.uid,12,60000)) return "limited";
       } else if(x.type==="private") {
-        if(!this.allowPrivate(x,onWait,onBlock)) return "limited";
+        // The five-slot verification buffer has no space. Do not spend
+        // media or normal update quota on the discarded remainder.
+        if(x.group && !(m.media>=MEDIA.daily) && user?.challenge?.until>this.now() && user.pending.length>=5 &&
+           !user.closed && !user.blockedUntil && user.verified!=="trusted" && !(user.verified>this.now())) {
+          onBlock?.("group",MEDIA.period);
+          if(this.quiet(x.uid,onWait) || !this.take("global",120,60000) || !this.take("albumFull:"+x.uid,1,60000)) return "limited";
+          const kept=user.pending.filter(item=>item.group===x.group).length;
+          if(kept) m.mediaClipped=(m.mediaClipped||0)+1;
+          this.push({type:"notice",chat:x.uid,mid:x.mid,text:"验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。"});
+          return "overflow";
+        }
+        const allowed=this.allowPrivate(x,waiting,blocked,user);
+        // A retry or an existing penalty must not generate another alert.
+        if(allowed===null && scope!=="user") return "limited";
+        if(allowed!==true) {
+          reason??=allowed;
+          return deny(muted?"muted":"limited");
+        }
       } else if((x.type==="answer" && this.quiet(x.uid,onWait)) ||
           !this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
       // Normal traffic cannot spend the reserve. Charge an eligible command
@@ -233,10 +285,14 @@ export class Store {
       } else m.received++;
       this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
         x.update,sig,this.now());
+      // Buffer only references from the allowlisted group. No user mutation,
+      // permission grant or outgoing action until the whole batch is checked.
+      if(x.type==="admin" && x.group && !x.cmd && !x.event && !x.boundary &&
+         this.scope.endsWith(":fresh")) return this.stageStaff(x);
       // No active/ready job may be overtaken. A sleeping album can absorb
       // further private items in the same transaction as admission.
       const head=x.type==="private" && x.group && m.pending ? this.next() : null;
-      const handled=(!m.pending || head?.due>this.now()) && inline && inline(x,head);
+      const handled=(!m.pending || head?.due>this.now()) && inline && inline(x,head,user);
       if(handled) {
         if(handled==="appended" && head) return {sleepUntil:head.due};
         if(!m.pending) return "handled";
@@ -246,6 +302,37 @@ export class Store {
       this.push(x);
       return "queued";
     },!maintenance);
+  }
+
+  stageStaff(x) {
+    const now=this.now(), state=this.meter.service;
+    const key="staff:"+JSON.stringify([state?.generation||0,state?.epoch||0,x.uid,x.thread,x.group]);
+    // Indexed pointer in the existing expiring rate table. Only an unstarted
+    // batch can change. Never append during a live role check or a retry.
+    const row=this.run("SELECT t.id,t.due,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due>?",key,now);
+    if(row) {
+      const job=JSON.parse(row.data);
+      if(job.type==="staffAlbum" && job.key===key && job.actor===x.uid && job.thread===x.thread &&
+         job.ids.length<MEDIA.items) {
+        job.ids.push(x.mid);
+        job.last=now;
+        if(job.ids.length===MEDIA.items) {
+          this.run("UPDATE tasks SET data=?,due=? WHERE id=?",encode(job),now,row.id);
+          return "queued";
+        }
+        this.run("UPDATE tasks SET data=? WHERE id=?",encode(job),row.id);
+        return {sleepUntil:row.due};
+      }
+    }
+    let u;
+    try { u=this.byThread(x.thread); }
+    catch(e) { if(e instanceof InvalidUser) return "handled"; throw e; }
+    if(!u || u.ban || u.closed || x.mid<=(u.lastControl||0)) return "handled";
+    const task=this.push({type:"staffAlbum",key,uid:u.uid,epoch:u.epoch,actor:x.uid,
+      thread:x.thread,ids:[x.mid]},MEDIA.window);
+    this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+      key,task,now);
+    return "delayed";
   }
 
   promote(row,job) {
@@ -269,6 +356,8 @@ export class Store {
   sendAlbum(id,job,ids) {
     const data={...job,type:"send",ids:ids.sort((a,b)=>a-b)};
     delete data.k;
+    delete data.key;
+    delete data.last;
     if(this.meter.pending===1) {
       this.run("UPDATE tasks SET data=?,due=?,tries=0 WHERE id=?",encode(data),this.now(),id);
     } else {
@@ -285,7 +374,8 @@ export class Store {
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
     const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
     const sql="INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)";
-    return this.run(data.type==="flush"?sql+" RETURNING id":sql,due,now,encode(data))?.id;
+    const link=data.type==="flush" || data.type==="staffAlbum";
+    return this.run(link?sql+" RETURNING id":sql,due,now,encode(data))?.id;
   }
   due() {
     return this.run("SELECT due FROM tasks WHERE due IS NOT NULL ORDER BY due,id LIMIT 1")?.due;
@@ -366,6 +456,8 @@ export class Store {
       (this.service.generation && !!this.run("SELECT 1 FROM retired_topics WHERE thread=?",thread));
   }
   save(u) {
+    // Eviction is safe even on rollback. Never cache an authorization.
+    this.bans.delete(u.uid);
     const original=this.loaded.get(u), now=this.now();
     if(original?.retired!==undefined && original.thread) {
       this.run("INSERT INTO retired_topics(thread,uid,generation) VALUES(?,?,?)",original.thread,u.uid,original.retired);

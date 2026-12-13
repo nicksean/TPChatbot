@@ -59,20 +59,20 @@ test("three failed attempts trigger cooldown",async()=>{
 test("two private sources, same album id, reversed arrival order",async()=>{
   const h=rig();h.seed(11,81);h.seed(12,82);
   for(const [uid,mid] of [[11,5],[12,8],[11,3],[12,7]]) await h.send(h.pm(uid,mid,"100"));
-  h.advance(2100);await h.pump();
+  h.advance(3100);await h.pump();
   assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessages").map(c=>[c.from_chat_id,c.message_thread_id,c.message_ids]),
     [[11,81,[3,5]],[12,82,[7,8]]]);
 });
 test("two admin threads, same album id, explicit recipients only",async()=>{
   const h=rig();h.seed(11,81);h.seed(12,82);
   for(const thread of [81,82,81,82]) await h.send(h.admin(thread,"photo",33,"100"));
-  h.advance(2200);await h.pump();
+  h.advance(3200);await h.pump();
   assert.deepEqual(h.calls.filter(c=>c.method==="copyMessages").map(c=>[c.chat_id,c.message_ids]),[[11,[1,3]],[12,[2,4]]]);
 });
 test("fresh role check: removed admin cannot flush or trust",async()=>{
   const h=rig();h.seed(11,81);await h.send(h.admin(81,"/reset"));
   await h.send(h.admin(81,"a",33,"9"));h.roles.delete(33);
-  await h.send(h.admin(81,"/trust"));h.advance(2200);await h.pump();
+  await h.send(h.admin(81,"/trust"));h.advance(3200);await h.pump();
   assert.equal(h.db.user(11).verified,0);assert.equal(h.count("copyMessage"),0);
 });
 test("ban invalidates queued album and old challenge",async()=>{
@@ -110,7 +110,7 @@ test("recover interrupted outbound write as unknown",async()=>{
 test("partial album and wrong destination trigger incident handling",async()=>{
   const h=rig();h.seed(11,81);h.override=m=>m==="forwardMessages"?{ok:true,result:[{message_id:1}]}:
     m==="forwardMessage"?{ok:true,result:{message_id:9,message_thread_id:99,chat:{id:-100123}}}:null;
-  await h.send(h.pm(11,1,"9"));await h.send(h.pm(11,2,"9"));h.advance(2200);await h.pump();
+  await h.send(h.pm(11,1,"9"));await h.send(h.pm(11,2,"9"));h.advance(3200);await h.pump();
   await h.send(h.pm(11,3));assert.deepEqual(h.failures(),["partial","misrouted"]);
   assert.equal(h.count("deleteMessage"),1);assert.equal(h.db.user(11).thread,null);
 });
@@ -123,8 +123,8 @@ test("bounded retries with no false delivery notice",async()=>{
 test("global and per user token buckets refill by time",()=>{
   const h=rig();
   assert.equal(h.db.admit({type:"private",uid:11,mid:1,update:1}),"queued");
-  h.advance(1999);
-  assert.equal(h.db.admit({type:"private",uid:11,mid:49,update:49}),"limited");
+  h.advance(999);
+  assert.equal(h.db.admit({type:"private",uid:11,mid:49,update:49}).denied,"limited");
   h.advance(1);assert.equal(h.db.admit({type:"private",uid:11,mid:50,update:50}),"queued");
   h.db.tx(()=>{for(let i=0;i<8;i++) assert.ok(h.db.take("callback",8,60000));assert.equal(h.db.take("callback",8,60000),false);});
 });
@@ -424,7 +424,7 @@ test("batch responses reject duplicate IDs or contradictory routing without repl
   for(const duplicate of [true,false]){
     const h=rig();h.seed(11,81);
     h.override=m=>m==="forwardMessages"?{ok:true,result:[{message_id:1},{message_id:duplicate?1:2,message_thread_id:99}]}:null;
-    await h.send(h.pm(11,1,"9"));await h.send(h.pm(11,2,"9"));h.advance(2200);await h.pump();
+    await h.send(h.pm(11,1,"9"));await h.send(h.pm(11,2,"9"));h.advance(3200);await h.pump();
     assert.deepEqual(h.failures(),[duplicate?"partial":"misrouted"]);
     h.restart();await h.pump();assert.equal(h.count("forwardMessages"),1);
   }
@@ -744,8 +744,8 @@ test("banned traffic and buffered pending messages avoid unnecessary alarms",asy
   storage.setAlarm=async at=>{writes++;return set(at);};
   await h.send(h.pm(11,1));assert.equal(writes,0);
   h.seed(12,82);await h.send(h.pm(12,1,"album"));
-  assert.equal(writes,1);assert.equal(await storage.getAlarm(),h.now()+2000);
-  h.restart();h.advance(2100);await storage.deleteAlarm();await h.bot.drain();
+  assert.equal(writes,1);assert.equal(await storage.getAlarm(),h.now()+3000);
+  h.restart();h.advance(3100);await storage.deleteAlarm();await h.bot.drain();
   assert.equal(h.count("forwardMessage"),1);
   assert.equal(await storage.getAlarm(),null);
 });
@@ -1104,7 +1104,7 @@ test("pre-verification album overflow warns once with the number kept",async()=>
   const messages=h.calls.filter(c=>c.method==="sendMessage"&&!c.reply_markup);
   assert.equal(messages.length,1);
   assert.match(messages[0].text,/相册.*5.*补发/);
-  await h.send(h.answer(11,h.db.user(11).challenge));h.advance(2000);await h.pump();
+  await h.send(h.answer(11,h.db.user(11).challenge));h.advance(3000);await h.pump();
   assert.deepEqual(h.calls.find(c=>c.method==="forwardMessages").message_ids,[1,2,3,4,5]);
 });
 
@@ -1928,14 +1928,14 @@ test("flood strikes ignore repeated rejected updates; automatic silence persists
   assert.equal(h.count("forwardMessage"),4);
 });
 
-test("a rejected ten-item album is one strike; subsequent legitimate album still forwards",async()=>{
+test("a text and two consecutive verified albums have independent pacing",async()=>{
   const h=rig();h.seed(11,81);await h.send(h.pm(11,1));
   for(let i=2;i<=11;i++) await h.send(h.pm(11,i,"late"));
   assert.equal(h.db.quiet(11),false);assert.equal(h.count("sendMessage"),0);
   h.advance(2000);
   for(let i=12;i<=21;i++) await h.send(h.pm(11,i,"fresh"));
   h.advance(2100);await h.pump();
-  assert.equal(h.count("forwardMessages"),1);
+  assert.equal(h.count("forwardMessages"),2);
   assert.equal(h.calls.at(-1).message_ids.length,10);
 });
 test("flood penalty cancels delayed private bot notices, pause notices and quiz callbacks",async t=>{
@@ -1950,7 +1950,7 @@ test("flood penalty cancels delayed private bot notices, pause notices and quiz 
   const res=await webhook(req,{...h.env});
   assert.equal(res.status,200);assert.ok(!res.headers.get("content-type")?.includes("json"));
 });
-test("manual bans suppress pending callback acknowledgements and edits without notices",async()=>{
+test("manual bans suppress pending callback acknowledgements and edits",async()=>{
   const h=rig();h.seed(11,81);
   h.db.tx(()=>{
     h.db.push({type:"answerNotice",uid:11,cb:"999",text:"old"},3000);
@@ -2234,7 +2234,7 @@ test("two users sharing a media group stay isolated through restart, duplicates 
   assert.equal(await h.ctx.storage.getAlarm(),due);
   await h.send(attachment(h,12,2,"same"));
   await h.send(attachment(h,12,2,"same"));
-  h.restart();h.advance(1500);await h.pump();
+  h.restart();h.advance(2500);await h.pump();
   assert.deepEqual(h.calls.map(c=>[c.from_chat_id,c.message_thread_id,c.message_ids]),[[11,81,[1,3]],[12,82,[2,4]]]);
   assert.equal(config(h).media,4);assert.equal(config(h).mediaGroups,2);
   assert.equal(await h.ctx.storage.getAlarm(),null);
@@ -2286,22 +2286,22 @@ test("old user-side album buffer is still delivered by its original deadline",as
   assert.deepEqual(h.calls[0].message_ids,[8,10,11]);assert.equal(config(h).pending,0);
 });
 
-test("pre-verification release bounds two waiting private albums without losing prior items",async()=>{
+test("pre-verification release bounds three waiting private albums without losing prior items",async()=>{
   const h=rig();
   for(let i=1;i<=3;i++) {
     await h.send(attachment(h,11,i,"g"+i));
     h.advance(10000);
   }
   await h.send(h.answer(11,h.db.user(11).challenge));
-  assert.equal(Object.keys(h.db.user(11).albums).length,2);
-  assert.equal(h.count("forwardMessage"),1);
-  h.advance(2000);await h.pump();
+  assert.equal(Object.keys(h.db.user(11).albums).length,3);
+  assert.equal(h.count("forwardMessage"),0);
+  h.advance(3000);await h.pump();
   assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[1,2,3]);
 });
 
 test("album strikes are per distinct group, cached at edge and persisted for fifteen minutes",async t=>{
   const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
-  await h.send(attachment(h,11,1,"first"));h.advance(2100);await h.pump();
+  for(let i=40;i<=42;i++) await h.send(attachment(h,11,i,"g"+i));h.advance(3100);await h.pump();
   await h.send(attachment(h,11,2,"fast"));
   const calls=h.stubCalls;
   for(let i=3;i<=11;i++) await h.send(attachment(h,11,i,"fast"));
@@ -2312,17 +2312,17 @@ test("album strikes are per distinct group, cached at edge and persisted for fif
     body:JSON.stringify(msg)}),{...h.env});
   assert.equal((await cold(attachment(h,11,12,"fast"))).status,200);
   assert.equal(h.db.operations,ops);
-  await h.send(attachment(h,11,13,"again"));await h.send(attachment(h,11,14,"third"));
-  assert.equal(h.db.quiet(11),true);assert.equal(config(h).media,1);
+  h.advance(3100);await h.send(attachment(h,11,13,"again"));h.advance(3100);await h.send(attachment(h,11,14,"third"));
+  assert.equal(h.db.quiet(11),true);assert.equal(config(h).media,3);
   const count=h.stubCalls;
   await h.send(h.pm(11,15));await h.send(attachment(h,11,16));
   assert.equal(h.stubCalls,count);
   await h.send(attachment(h,12,2,"fast"));
-  assert.equal(config(h).media,2);assert.equal(config(h).mediaGroups,2);
+  assert.equal(config(h).media,4);assert.equal(config(h).mediaGroups,4);
   h.restart();h.advance(899999);
   assert.equal((await cold(attachment(h,11,17))).headers.get("content-type")?.includes("json")||false,false);
-  assert.equal(config(h).media,2);
-  h.advance(1);await h.send(attachment(h,11,18));assert.equal(config(h).media,3);
+  assert.equal(config(h).media,4);
+  h.advance(1);await h.send(attachment(h,11,18));assert.equal(config(h).media,5);
   assert.equal(h.db.user(11).ban,false);assert.equal(h.count("sendMessage"),0);
 });
 
@@ -2351,15 +2351,15 @@ test("all private attachment types count once and usage separates inbound albums
   await h.send(bad);await h.request(attachment(h,11,mid++),{auth:"wrong"});
   assert.equal(h.stubCalls,before);
   await h.send(attachment(h,11,mid++,"x"));await h.send(attachment(h,11,mid++,"x"));
-  h.advance(2000);await h.pump();
+  h.advance(3000);await h.pump();
   await h.send(h.admin(81,"photo",33,"x"));await h.send(h.admin(81,"photo",33,"x"));
-  h.advance(2000);await h.pump();await h.send(h.admin(0,"/usage"));
+  h.advance(3000);await h.pump();await h.send(h.admin(0,"/usage"));
   assert.equal(h.count("copyMessages"),1);
   assert.match(h.calls.at(-1).text,/私聊媒体 11 \/ 800 项，含相册 1 组/);
   assert.equal(config(h).media,11);assert.equal(config(h).mediaGroups,1);
 });
 
-test("three album starts per rolling minute, two second merge cutoff, independent item quota",async t=>{
+test("three album starts per rolling minute, merge grace, independent item quota",async t=>{
   const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
   const first=h.now();
   for(const [i,delay] of [[1,0],[2,10000],[3,20000],[4,30000]]) {
@@ -2372,18 +2372,19 @@ test("three album starts per rolling minute, two second merge cutoff, independen
   assert.equal(config(h).mediaGroups,4);
   h.advance(1999);await h.send(attachment(h,11,6,"next"));
   h.advance(1);await h.send(attachment(h,11,7,"next"));
-  assert.equal(config(h).media,5);
-  assert.deepEqual(h.calls.at(-1).message_ids,[5,6]);
+  assert.equal(config(h).media,6);
+  h.advance(1600);await h.pump();
+  assert.deepEqual(h.calls.at(-1).message_ids,[5,6,7]);
   for(let i=0;i<3;i++) {
     for(let j=0;j<10;j++) await h.send(attachment(h,12,10*i+j+1,"a"+i));
     h.advance(10000);
   }
-  assert.equal(config(h).media,35);
+  assert.equal(config(h).media,36);
   h.restart();await h.send(attachment(h,12,31));
-  assert.equal(config(h).media,35);assert.equal(h.db.quiet(12),false);
+  assert.equal(config(h).media,36);assert.equal(h.db.quiet(12),false);
   await h.send(h.pm(12,32));
   assert.equal(h.calls.at(-1).message_id,32);
-  h.advance(30000);await h.send(attachment(h,12,33));assert.equal(config(h).media,36);
+  h.advance(30000);await h.send(attachment(h,12,33));assert.equal(config(h).media,37);
 });
 
 test("per-user daily limit blocks only this user's media through UTC reset, without muting text",async t=>{
@@ -2395,7 +2396,7 @@ test("per-user daily limit blocks only this user's media through UTC reset, with
   assert.equal(config(h).media,100);assert.equal(h.count("forwardMessages"),10);
   const count=h.stubCalls;
   for(let i=101;i<=110;i++) await h.send(attachment(h,11,i));
-  assert.equal(h.stubCalls,count);assert.equal(h.db.quiet(11),false);
+  assert.equal(h.stubCalls,count+1);assert.equal(h.db.quiet(11),false);
   h.restart();
   await h.send(h.pm(11,111));await h.send(attachment(h,12,1));
   assert.equal(h.count("forwardMessage"),2);assert.equal(config(h).media,101);
@@ -2418,7 +2419,7 @@ test("global media cap holds across concurrent requests, protects text and contr
   h.advance(2500);
   await h.send(h.pm(11,2));await h.send(h.admin(81,"photo",33,"staff"));
   await h.send(h.admin(81,"photo",33,"staff"));
-  h.advance(2000);await h.pump();
+  h.advance(3000);await h.pump();
   assert.equal(h.count("copyMessages"),1);assert.equal(h.count("forwardMessage"),2);
   await h.send(h.admin(0,"/usage"));
   assert.match(h.calls.at(-1).text,/私聊媒体 800 \/ 800/);
@@ -2444,13 +2445,278 @@ test("global quota denial is never cached on rollback, even at the last availabl
 test("full admin album rechecks live role before delivery and clears its timer on denial",async t=>{
   const h=rig();t.mock.method(console,"warn",()=>{});h.seed(11,81);
   h.override=(method,body)=>{
-    if(method==="getChatMember" && h.count(method)===10) {
+    if(method==="getChatMember" && h.count(method)===1) {
       h.roles.delete(33);
       return {ok:true,result:{user:{id:33},status:"administrator"}};
     }
   };
   for(let i=0;i<10;i++) await h.send(h.admin(81,"item",33,"staff"));
-  assert.equal(h.count("getChatMember"),11);assert.equal(h.count("copyMessages"),0);
+  assert.equal(h.count("getChatMember"),2);assert.equal(h.count("copyMessages"),0);
   assert.equal(config(h).pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
   assert.deepEqual(h.failures(),["denied"]);
+});
+
+test("media quota and cold restart cannot hide a committed job after alarm failure",async t=>{
+  for(const cold of [false,true]) {
+    const h=rig();h.seed(11,81);h.db.tx(m=>m.media=799);
+    const s=h.ctx.storage,original=s.setAlarm;
+    s.setAlarm=async()=>{throw Error("alarm unavailable");};
+    const first=attachment(h,11,1,"g");
+    assert.equal(await h.request(first),503);
+    assert.equal(config(h).pending,1);
+    assert.equal(await h.request(attachment(h,11,2,"g")),503);
+    s.setAlarm=original;if(cold) h.restart();
+    assert.equal(await h.request(attachment(h,11,3,"g")),200);
+    assert.equal(await h.request(first),200);
+    assert.ok(await s.getAlarm());
+    h.advance(6500);await s.deleteAlarm();await h.bot.drain();
+    assert.equal(h.count("forwardMessage"),1);assert.equal(config(h).pending,0);
+    assert.equal(await s.getAlarm(),null);
+  }
+});
+test("scheduled maintenance repairs stranded work without waking an idle queue",async()=>{
+  const h=rig();h.seed(11,81);
+  await h.send(attachment(h,11,1,"repair"));
+  await h.ctx.storage.deleteAlarm();h.restart();await h.bot.scheduledCleanup();
+  assert.ok(await h.ctx.storage.getAlarm());
+  h.advance(6000);await h.bot.drain();assert.equal(h.count("forwardMessage"),1);
+  await h.bot.scheduledCleanup();assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("ban before admission uses no ordinary budget, suppresses a whole group and clears on unban",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.admin(81,"/ban"));
+  const before=config(h),calls=h.stubCalls;
+  for(let i=1;i<=10;i++) await h.send(attachment(h,11,i,"denied"));
+  assert.equal(h.stubCalls,calls+1);
+  const ops=h.db.operations;
+  await h.request(h.pm(11,20));assert.equal(h.db.operations,ops);
+  const after=config(h);assert.equal(after.received,before.received);assert.equal(after.media,0);
+  assert.equal(after.write,before.write+3);
+  h.restart();await h.request(attachment(h,11,22));assert.equal(config(h).received,before.received);
+  await h.send(h.admin(81,"/unban"));await h.send(attachment(h,11,23,"new"));
+  assert.ok(h.db.user(11).challenge);assert.equal(config(h).media,1);
+});
+test("verified text then 25 interleaved images preserve three independent sorted albums",async()=>{
+  const h=rig();h.seed(11,81);await h.send(h.pm(11,100));h.advance(500);
+  for(let j=10;j>0;j--) for(let k=0;k<3;k++) {
+    const id=k*10+j;if(id<=25) await h.send(attachment(h,11,id,"g"+k));
+  }
+  h.advance(6500);await h.pump();
+  const batches=h.calls.filter(c=>c.method==="forwardMessages").map(c=>c.message_ids);
+  assert.deepEqual(batches.map(ids=>ids.length),[10,10,5]);
+  assert.deepEqual(batches.flat(),Array.from({length:25},(_,i)=>i+1));
+  assert.equal(config(h).mediaGroups,3);assert.equal(config(h).media,25);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("late items have bounded grace and a separate follow-up without automatic penalties",async()=>{
+  const h=rig();h.seed(11,81);
+  await h.send(attachment(h,11,1,"late"));
+  h.advance(2050);await h.send(attachment(h,11,2,"late"));
+  h.advance(950);await h.pump();assert.equal(h.calls.length,0);
+  h.advance(700);await h.pump();assert.deepEqual(h.calls[0].message_ids,[1,2]);
+  h.advance(3300);await h.send(attachment(h,11,3,"late"));h.advance(6500);await h.pump();
+  assert.equal(h.calls.at(-1).message_id,3);assert.equal(config(h).mediaGroups,1);
+  assert.equal(h.db.quiet(11),false);assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("file and image bursts share a rolling quota; over-limit tail groups count as a single strike",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  for(let i=1;i<=30;i++) await h.send(attachment(h,11,i,"g"+Math.ceil(i/10),i<=20?"document":"photo"));
+  for(let i=31;i<=35;i++) await h.send(attachment(h,11,i,"tail"+i,"document"));
+  assert.equal(h.count("forwardMessages"),3);assert.equal(config(h).media,30);
+  assert.equal(h.db.quiet(11),false);
+  h.advance(3000);await h.send(h.pm(11,40));assert.equal(h.calls.at(-1).message_id,40);
+  h.advance(58000);await h.send(attachment(h,11,41,"","document"));
+  assert.equal(config(h).media,31);
+});
+test("admin album role retry defers the whole batch, keeps order and checks again after restart",async()=>{
+  const h=rig();h.seed(11,81);
+  h.override=m=>m==="getChatMember" && h.count(m)===2?{retry:5}:null;
+  for(let i=0;i<3;i++) await h.send(h.admin(81,"doc",33,"g"));
+  h.advance(6000);await h.pump();assert.equal(h.count("copyMessages"),0);
+  h.restart();h.advance(5000);await h.pump();
+  assert.equal(h.count("copyMessages"),1);assert.deepEqual(h.calls.at(-1).message_ids,[1,2,3]);
+  assert.equal(h.count("copyMessage"),0);assert.equal(h.count("getChatMember"),3);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+test("usage separates denied media, possibly clipped albums and Telegram partial results",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);t.mock.method(console,"warn",()=>{});h.seed(11,81);h.db.tx(m=>m.media=798);
+  h.override=m=>m==="forwardMessages"?{ok:true,result:[{message_id:123}]}:null;
+  for(let i=1;i<=5;i++)await h.send(attachment(h,11,i,"clip"));
+  h.advance(6500);await h.pump();await h.send(h.admin(0,"/usage"));
+  assert.match(h.calls.at(-1).text,/媒体拒绝 [1-9].*疑似缺项 1.*接口部分成功 1/);
+  assert.equal(config(h).media,800);
+});
+
+test("one-second pacing quotes each rejected private message and never acknowledges a successful delivery",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.send(h.pm(11,1));assert.equal(await h.lastResponse.text(),"OK");
+  h.advance(999);const denied=h.pm(11,2);
+  await h.send(denied);
+  const response=await h.lastResponse.json();
+  assert.equal(response.method,"sendMessage");assert.equal(response.chat_id,11);
+  assert.deepEqual(response.reply_parameters,{message_id:2,allow_sending_without_reply:true});
+  assert.match(response.text,/【限流】.*未转发.*1 秒/);
+  assert.doesNotMatch(JSON.stringify(response),/private-sample|BAN|话题/);
+  assert.equal(h.lastResponse.headers.get("X-Bucket-Wait"),null);
+  assert.equal(await h.ctx.storage.getAlarm(),null);assert.equal(config(h).pending,0);
+  h.restart();await h.send(h.pm(11,2));assert.equal(await h.lastResponse.text(),"OK");
+  h.advance(1);await h.send(attachment(h,11,3,"","document"));
+  assert.equal(await h.lastResponse.text(),"OK");
+  await h.send(h.pm(11,4));assert.equal((await h.lastResponse.json()).reply_parameters.message_id,4);
+  h.advance(1000);await h.send(h.pm(11,5));
+  assert.deepEqual(h.calls.map(c=>c.message_id),[1,3,5]);
+  assert.equal(h.count("sendMessage"),0);
+  assert.equal(config(h).api,5);assert.equal(config(h).received,3);
+  assert.equal(config(h).rejectionsSent,2);assert.equal(config(h).reserved,0);
+  assert.equal(h.stubCalls,6);
+});
+
+test("automatic silence explains duration once and suppresses subsequent requests at the edge",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.send(h.pm(11,1));
+  for(let mid=2;mid<=6;mid++) {
+    await h.send(h.pm(11,mid));const reply=await h.lastResponse.json();
+    assert.equal(reply.reply_parameters.message_id,mid);
+    if(mid===6) assert.match(reply.text,/限流.*10 分钟/);
+    assert.doesNotMatch(reply.text,/BAN/);
+  }
+  const n=h.stubCalls;await h.send(h.pm(11,7));
+  assert.equal(h.stubCalls,n);assert.equal(await h.lastResponse.text(),"OK");
+  assert.equal(config(h).rejectionsSent,5);assert.equal(config(h).received,1);
+  h.advance(600000);await h.send(h.pm(11,8));assert.equal(h.count("forwardMessage"),2);
+});
+
+test("ban alerts only the affected user, once on transition and with a bounded first rejection",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  await h.send(h.admin(81,"/ban"));await h.send(h.admin(81,"/ban"));
+  const notices=h.calls.filter(c=>c.chat_id>0);
+  assert.equal(notices.length,1);assert.equal(notices[0].chat_id,11);
+  assert.match(notices[0].text,/封禁（BAN）/);
+  await h.send(h.pm(11,42));const reply=await h.lastResponse.json();
+  assert.match(reply.text,/封禁（BAN）.*未转发/);assert.doesNotMatch(reply.text,/限流/);
+  assert.equal(reply.chat_id,11);assert.equal(reply.reply_parameters.message_id,42);
+  h.restart();await h.send(h.pm(11,43));assert.equal(await h.lastResponse.text(),"OK");
+  await h.send(h.pm(12,44));assert.equal(h.calls.at(-1).message_id,44);
+  await h.send(h.admin(81,"/unban"));await h.send(h.pm(11,45));
+  assert.ok(h.db.user(11).challenge);assert.equal(config(h).rejectionsSent,2);
+});
+
+test("failed ban notice cannot undo moderation, retry or create a stranded task",async()=>{
+  const h=rig();h.seed(11,81);
+  h.override=(method,b)=>{if(method==="sendMessage" && b.chat_id===11) throw Error("offline");};
+  await h.send(h.admin(81,"/ban"));await h.pump();
+  assert.equal(h.db.user(11).ban,true);assert.equal(config(h).pending,0);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+  assert.equal(h.calls.filter(c=>c.chat_id===11).length,1);
+});
+
+test("one quoted album warning for a denied group, no successful album receipts or duplicated alerts",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  for(let i=1;i<=3;i++) await h.send(attachment(h,11,i,"g"+i));
+  await h.send(attachment(h,11,4,"g4"));const msg=await h.lastResponse.json();
+  assert.match(msg.text,/相册限流.*未转发.*3 组/);assert.equal(msg.reply_parameters.message_id,4);
+  assert.equal(h.lastResponse.headers.get("X-Media-Block"),null);
+  const n=h.stubCalls;
+  for(let i=5;i<14;i++) await h.send(attachment(h,11,i,"g4"));
+  assert.equal(h.stubCalls,n);
+  h.advance(3100);await h.pump();
+  assert.equal(h.count("forwardMessage"),3);assert.equal(h.count("sendMessage"),0);
+  assert.equal(config(h).rejectionsSent,1);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("media and text strikes are independent; media mute, daily limits and cooldown have different reasons",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);h.seed(13,83);
+  await h.send(h.pm(11,1));
+  for(let i=2;i<=4;i++) await h.send(h.pm(11,i));
+  for(let i=5;i<=6;i++) await h.send(attachment(h,11,i));
+  assert.equal(h.db.quiet(11),false);
+  h.advance(300);await h.send(attachment(h,11,7));
+  assert.match((await h.lastResponse.json()).text,/限流.*15 分钟/);
+  h.db.tx(m=>{m.media=800;const u=h.db.user(13);u.cooldown=h.now()+60000;h.db.save(u);});
+  h.advance(2000);await h.send(attachment(h,12,8));
+  assert.match((await h.lastResponse.json()).text,/媒体限流.*机器人.*08:00/);
+  await h.send(h.pm(13,9));assert.match((await h.lastResponse.json()).text,/验证冷却.*1 分钟/);
+});
+
+test("denial feedback is metered, fails closed on rollback and never spends the management reserve",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);await h.send(h.pm(11,1));
+  const sql=h.ctx.storage.sql,exec=sql.exec, denied=h.pm(11,2);
+  sql.exec=(q,...args)=>{if(q.startsWith("UPDATE config")) throw Error("rollback");return exec(q,...args);};
+  assert.equal(await h.request(denied),503);sql.exec=exec;
+  assert.equal(config(h).api,1);assert.equal(config(h).rejectionsSent,0);
+  await h.send(denied);assert.equal((await h.lastResponse.json()).reply_parameters.message_id,2);
+  h.db.tx(m=>m.rejectionsSent=200);await h.send(h.pm(11,3));
+  assert.equal(await h.lastResponse.text(),"OK");assert.equal(config(h).api,2);
+  assert.equal(config(h).reserved,0);assert.match(h.bot.usage(),/拒绝及封禁提示 200/);
+  h.advance(DAY);await h.send(h.pm(11,4));await h.send(h.pm(11,5));
+  assert.equal(config(h).rejectionsSent,1);
+  h.db.tx(m=>m.api=7200);await h.send(h.pm(11,6));assert.equal(await h.lastResponse.text(),"OK");
+  assert.equal(config(h).api,7200);
+});
+
+test("uncertain forward, explicit failure and partial batch quote only the source and never infer missing IDs",async t=>{
+  t.mock.method(console,"warn",()=>{});
+  for(const [outcome,pattern] of [[{unknown:true},/未能确认投递/],[{rejected:true},/转发失败/],
+      [{ok:true,result:[{message_id:91}]},/本批 2 项.*可能部分已送达/]]) {
+    const h=rig();h.seed(11,81);
+    h.override=m=>m.startsWith("forward")?outcome:null;
+    if(outcome.ok) {
+      await h.send(attachment(h,11,9,"album"));await h.send(attachment(h,11,3,"album"));
+      h.advance(3200);await h.pump();
+    } else await h.send(h.pm(11,3));
+    const b=h.calls.at(-1);assert.equal(b.method,"sendMessage");
+    assert.equal(b.chat_id,11);assert.equal(b.reply_parameters.message_id,3);
+    assert.match(b.text,pattern);assert.equal(h.count("sendMessage"),1);
+    assert.equal(await h.ctx.storage.getAlarm(),null);
+  }
+});
+
+test("Telegram 429 exhaustion quotes the private original with a separate provider-limit reason",async t=>{
+  t.mock.method(console,"warn",()=>{});
+  const h=rig();h.seed(11,81);
+  h.override=m=>m==="forwardMessage"?{retry:2}:null;
+  await h.send(h.pm(11,35));
+  for(let i=0;i<3;i++){h.advance(2100);await h.pump();}
+  const b=h.calls.at(-1);
+  assert.equal(b.chat_id,11);assert.equal(b.reply_parameters.message_id,35);
+  assert.match(b.text,/Telegram 限流.*未转发.*重试已停止/);assert.equal(config(h).pending,0);
+});
+test("custom low API budget caps feedback; forged or unrelated commands cannot trigger an alert",async()=>{
+  const h=rig();h.env.DAILY_API_LIMIT="10";h.restart();h.seed(11,81);
+  await h.send(h.pm(11,1));
+  assert.equal(await h.request(h.pm(11,2),{auth:"invalid"}),403);
+  await h.send(h.pm(11,3,"","/start@UnrelatedBot"));assert.equal(await h.lastResponse.text(),"OK");
+  assert.equal(config(h).api,1);
+  await h.send(h.pm(11,4));assert.equal((await h.lastResponse.json()).reply_parameters.message_id,4);
+  await h.send(h.pm(11,5));assert.equal(await h.lastResponse.text(),"OK");
+  assert.match(h.bot.usage(),/拒绝及封禁提示 1 \/ 1/);assert.equal(config(h).api,2);
+});
+
+test("100 rapid texts after a ban cost one DO call on a warm edge and an unban invalidates the hint",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);h.seed(12,82);
+  await h.send(h.admin(81,"/ban"));
+  const calls=h.stubCalls;
+  for(let i=1;i<=100;i++) {
+    await h.request(h.pm(11,i));
+    assert.equal(h.lastResponse.headers.get("X-Ban-Wait"),null);
+    if(i===1) assert.match((await h.lastResponse.json()).text,/封禁（BAN）/);
+    else assert.equal(await h.lastResponse.text(),"OK");
+  }
+  assert.equal(h.stubCalls,calls+1);assert.equal(h.count("forwardMessage"),0);
+  await h.send(h.pm(12,1));assert.equal(h.count("forwardMessage"),1);
+  h.advance(3000);await h.request(h.pm(11,101));assert.equal(h.stubCalls,calls+3);
+  assert.equal(await h.lastResponse.text(),"OK");
+  await h.send(h.admin(81,"/unban"));await h.send(h.pm(11,102));
+  assert.ok(h.db.user(11).challenge);
+});
+test("a ban hint does not slide on edge hits and expires after an unban from a different isolate",async t=>{
+  const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
+  await h.send(h.admin(81,"/ban"));await h.request(h.pm(11,1));
+  const admin=h.admin(81,"/unban");
+  await webhook(new Request(origin+"/webhook",{method:"POST",
+    headers:{"Content-Type":"application/json","X-Telegram-Bot-Api-Secret-Token":h.env.WEBHOOK_SECRET},
+    body:JSON.stringify(admin)}),{...h.env});
+  await h.pump();assert.equal(h.db.user(11).ban,false);
+  h.advance(2999);const calls=h.stubCalls;await h.request(h.pm(11,2));assert.equal(h.stubCalls,calls);
+  h.advance(1);await h.send(h.pm(11,3));assert.ok(h.db.user(11).challenge);
 });

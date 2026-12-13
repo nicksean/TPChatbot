@@ -1,4 +1,4 @@
-import {MEDIA,isMedia,mediaBlock,cacheBlock,blockKey} from "./media.js";
+import {BAN_HINT_MS,MEDIA,isMedia,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import { rejection, validGroup, validAdmins } from "./issues.js";
 import { protectedCommand } from "./service.js";
 import { setup, recoveryPage, destination } from "./setup.js";
@@ -31,7 +31,7 @@ function edgeState(env) {
   const state={token:env.BOT_TOKEN,secret:env.WEBHOOK_SECRET,expected:encoder.encode(env.WEBHOOK_SECRET),
     adminIds:env.ADMIN_IDS,admins:new Set(env.ADMIN_IDS.split(",")),group:env.SUPERGROUP_ID,
     groupValid:validGroup(env.SUPERGROUP_ID),mode:env.LEGACY_MODE,binding:env.BOT,map:env.TOPIC_MAP,
-    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),until:0};
+    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),recheckUntil:0,until:0};
   recent.set(env,state);
   return state;
 }
@@ -161,15 +161,37 @@ export async function webhook(request, env) {
     // Only cache a *confirmed* empty DO bucket. Never cache access grants.
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
-    if((item.type==="private" || item.type==="answer") && cache.buckets.get("mute:"+item.uid)>now) return ok();
-    if(bucket && cache.buckets.get(bucket)>now) return ok();
-    if(mediaBlock(cache.buckets,item,now)) return ok();
+    const personal=item.type==="private" || item.type==="answer";
+    if((personal && (cache.bans.get(item.uid)>now || cache.buckets.get("mute:"+item.uid)>now)) ||
+       (bucket && cache.buckets.get(bucket)>now) || mediaBlock(cache.buckets,item,now)) {
+      if(isMedia(item)) {
+        const day=Math.floor(now/86400000);
+        if(cache.dropDay!==day) { cache.dropDay=day; cache.drops=0; }
+        cache.drops++;
+      }
+      return ok();
+    }
     if(cache.until>now && !protectedCommand(item)) return reject(503);
     const stub = env.BOT.get(env.BOT.idFromName("singleton"));
+    // Best effort, aggregate only. Never contact storage to report a cache hit.
+    // normalize() does not copy any client-supplied telemetry fields.
+    if(cache.drops) {
+      if(cache.dropDay===Math.floor(now/86400000)) item.edgeDrops=[cache.dropDay,cache.drops];
+      cache.drops=0;
+    }
     const result=await stub.fetch("https://internal/accept", {method:"POST",
       body:JSON.stringify({...item,botId,update:u.update_id})});
     if(result.status===200) {
       if(protectedCommand(item)) cache.until=0;
+      // An unban may address a thread, not an explicit UID. Discard only
+      // negative hints. Recheck storage even if an old response arrives late.
+      if(item.type==="admin" && item.cmd==="/unban") {
+        cache.bans.clear();
+        cache.recheckUntil=Date.now()+BAN_HINT_MS;
+      } else if(personal && now>=cache.recheckUntil &&
+                Number(result.headers.get("X-Ban-Wait"))===BAN_HINT_MS && now+BAN_HINT_MS>Date.now()) {
+        cacheBlock(cache.bans,item.uid,now+BAN_HINT_MS);
+      }
       if(isMedia(item)) {
         const scope=result.headers.get("X-Media-Block"),ms=Number(result.headers.get("X-Media-Wait"));
         const daily=scope==="all" || scope==="user";

@@ -1,3 +1,4 @@
+import {quote} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
 import {MEDIA} from "./media.js";
@@ -62,8 +63,8 @@ export class Logic {
     return u;
   }
 
-  notify(chat,text,thread) {
-    this.db.push({type:"notice",chat,text,thread});
+  notify(chat,text,thread,mid) {
+    this.db.push({type:"notice",chat,text,thread,mid});
   }
 
   challenge(u) {
@@ -82,9 +83,8 @@ export class Logic {
 
   // Admission can merge an album while the queue sleeps. Keep migration
   // lookups, callbacks and all work behind ready tasks on the recoverable queue.
-  inlinePrivate(x,head) {
+  inlinePrivate(x,head,u) {
     if(x.type!=="private" || this.env.LEGACY_MODE!=="fresh") return false;
-    const u=this.db.user(x.uid);
     // Start new challenges only in the pump, after any storage backoff.
     if(u?.ban) return true;
     const now=this.now();
@@ -98,13 +98,13 @@ export class Logic {
     const db=this.db, now=this.now();
     if(u.ban) return;
     if(u.closed) {
-      if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,"当前对话已关闭。");
+      if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,"当前对话已关闭。本条未转发。",undefined,x.mid);
       return;
     }
     if(!trusted(u,now) && u.challenge && u.challenge.until<=now) expire(u);
     if(u.blockedUntil) {
       if(now<u.blockedUntil) {
-        if(db.take("blocked:"+u.uid,1,60000)) this.notify(u.uid,"正在核对话题，请稍后重发。");
+        if(db.take("blocked:"+u.uid,1,60000)) this.notify(u.uid,"正在核对话题，本条未转发，请稍后重发。",undefined,x.mid);
         return;
       }
       delete u.creating;
@@ -124,9 +124,9 @@ export class Logic {
         if(x.group && !trusted(u,now)) {
           if(db.take("albumFull:"+u.uid,1,60000)) {
             const kept=u.pending.filter(item=>item.group===x.group).length;
-            this.notify(u.uid,"验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。");
+            this.notify(u.uid,"验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。",undefined,x.mid);
           }
-        } else if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，请稍后重发。");
+        } else if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，本条未转发，请稍后重发。",undefined,x.mid);
         return;
       }
       u.pending.push({mid:x.mid,group:x.group});
@@ -188,7 +188,7 @@ export class Logic {
     const album=u.albums[k];
     if(!album) {
       // Verification can release several older groups together. Flush the
-      // oldest private group before opening a third, without dropping its IDs.
+      // oldest private group before opening a fourth, without dropping its IDs.
       const keys=Object.keys(u.albums);
       let open=keys.length;
       if(!actor && open>=MEDIA.pending) {
@@ -221,6 +221,7 @@ export class Logic {
       delete u.albums[k];
       return;
     }
+    buffered.last=this.now();
     db.run("UPDATE tasks SET data=? WHERE id=?",JSON.stringify(buffered),album.task);
     return "appended";
   }
@@ -297,7 +298,7 @@ export class Logic {
     switch(x.type) {
       case "notice":
         if(x.chat!==this.group && u?.ban) return;
-        return ["sendMessage",{chat_id:x.chat,...thread,text:x.text}];
+        return ["sendMessage",{chat_id:x.chat,...thread,...quote(x.mid),text:x.text}];
       case "remove": return ["deleteMessage",{chat_id:this.group,message_id:x.mid}];
       case "answerNotice": return ["answerCallbackQuery",{callback_query_id:x.cb,text:x.text}];
       case "answered": return ["editMessageText",{chat_id:x.uid,message_id:x.mid,text:"验证通过。"}];

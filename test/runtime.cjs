@@ -80,7 +80,15 @@ async function main() {
       message:{message_id:77,from:{id:555},chat}}})).status,200);
     for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessage");i++) await wait(50);
     assert.equal(calls.filter(c=>c[0]==="forwardMessage").length,1);
-    await wait(2050);
+    await wait(1100);
+    const accepted=await send({update_id:6,message:{message_id:6,from:a,chat,text:"accepted"}});
+    assert.equal(await accepted.text(),"OK");
+    const limited=await send({update_id:7,message:{message_id:7,from:a,chat,text:"denied"}});
+    const notice=await limited.json();
+    assert.equal(notice.chat_id,9);assert.equal(notice.reply_parameters.message_id,7);
+    assert.match(notice.text,/限流.*未转发/);
+    assert.equal(limited.headers.get("X-Bucket-Wait"),null);
+    console.log("PASS workerd: quoted rate-limit response, silent success");
     for (const mid of [4,5]) {
       assert.equal((await send({update_id:mid,message:{message_id:mid,from:a,chat,photo:[{}],media_group_id:"9"}})).status,200);
     }
@@ -148,7 +156,7 @@ async function main() {
     assert.equal(calls.filter(([m])=>m==="setWebhook").at(-1)[1].drop_pending_updates,true);
     await wait(2050);
     assert.equal((await send({update_id:20,message:{message_id:20,from:a,chat,text:"again"}})).status,200);
-    await waitFor(()=>calls.filter(([m])=>m==="forwardMessage").length===2);
+    await waitFor(()=>calls.filter(([m])=>m==="forwardMessage").length===3);
     assert.equal(calls.filter(([m])=>m==="createForumTopic").length,1);
     console.log("PASS workerd: private shutdown, confirmed deletion, signed recovery, original topic reused");
     console.log("PASS workerd: authenticated topic close and reopen with Telegram confirmation");

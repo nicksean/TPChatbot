@@ -1,7 +1,8 @@
 // Only private inbound attachments use this budget. Never retain a file identifier.
+export const BAN_HINT_MS=3000;
 export const MEDIA=Object.freeze({
-  daily:800,personal:100,minute:30,groups:3,gap:10000,window:2000,items:10,
-  pending:2,strikes:3,period:30000,mute:900000
+  daily:800,personal:100,minute:30,groups:3,unverifiedGap:10000,window:3000,idle:1500,hard:6000,items:10,
+  pending:3,strikes:3,period:30000,mute:900000
 });
 export const isMedia=x=>x.type==="private" && !!(x.media || x.group);
 export const blockKey=(x,scope)=>scope==="all" ? "media" :
@@ -24,7 +25,7 @@ export function mediaBlock(map,x,now) {
 }
 
 // Reuse the per-user flood record. The rolling windows survive restarts and UTC rollover.
-export function admitMedia(v,m,x,now,eligible,onBlock) {
+export function admitMedia(v,m,x,now,eligible,onBlock,verified) {
   const a=v.media??={items:[],groups:[],hits:[]};
   if(a.day!==m.day) { a.day=m.day; a.count=0; }
   if(a.count>=MEDIA.personal) { onBlock("user"); return null; }
@@ -38,25 +39,50 @@ export function admitMedia(v,m,x,now,eligible,onBlock) {
     return null;
   }
   const group=x.group && a.groups.find(g=>g[0]===x.group);
-  const blocked=x.group && (group ? now-group[1]>=MEDIA.window || group[2]>=MEDIA.items :
-    a.groups.length>=MEDIA.groups || (a.groups.length && now-a.groups.at(-1)[1]<MEDIA.gap));
+  // A late item still belongs to the original rolling group. A closed batch
+  // can be followed by another delivery, but never renews the per-group cap.
+  const blocked=x.group && (group ? group[2]>=MEDIA.items :
+    a.groups.length>=MEDIA.groups || (!verified && a.groups.length &&
+      now-a.groups.at(-1)[1]<MEDIA.unverifiedGap));
   if(!eligible || blocked || a.items.length>=MEDIA.minute) {
+    if(group && !group[3]) {
+      group[3]=1;
+      m.mediaClipped=(m.mediaClipped||0)+1;
+    }
+    // A single oversize selection may have many trailing group identifiers.
+    // Do not punish it repeatedly, or write a rate row per rejected item.
+    if(x.group && !group && a.tailUntil>now) {
+      onBlock("group",MEDIA.period);
+      return null;
+    }
+    if(x.group) a.tailUntil=now+MEDIA.window;
     a.hits.push([x.mid,x.update,now,x.group||""]);
     if(a.hits.length>=MEDIA.strikes) {
       v.until=now+MEDIA.mute;
       a.hits=[];
-    } else onBlock(x.group?"group":"item",MEDIA.period);
+    } else {
+      const why=!eligible ? (v.left<1?"tokens":"pace") :
+        !blocked ? "items" : group ? "oversize" : a.groups.length>=MEDIA.groups ? "groups" : "unverified";
+      onBlock(x.group?"group":"item",MEDIA.period,why);
+    }
     return false;
   }
+  let current=group;
   if(group) group[2]++;
   else if(x.group) {
-    a.groups.push([x.group,now,1]);
+    current=[x.group,now,1];
+    a.groups.push(current);
     m.mediaGroups=(m.mediaGroups||0)+1;
   }
   a.items.push(now);
   a.count++;
   m.media=(m.media||0)+1;
-  if(m.media>=MEDIA.daily) onBlock("all");
-  else if(a.count>=MEDIA.personal) onBlock("user");
+  // Telegram supplies no expected size. Flag a possible truncation once,
+  // even if the edge will absorb every remaining item of this selection.
+  if(current && current[2]<MEDIA.items && !current[3] &&
+     (m.media>=MEDIA.daily || a.count>=MEDIA.personal)) {
+    current[3]=1;
+    m.mediaClipped=(m.mediaClipped||0)+1;
+  }
   return true;
 }
