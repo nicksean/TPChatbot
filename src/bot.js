@@ -1,3 +1,4 @@
+import {shutdown} from "./shutdown.js";
 import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
 import {telegram} from "./edge.js";
 import {Store, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
@@ -88,8 +89,10 @@ export class Engine extends Logic {
   async accept(x) {
     try {
       const now=this.now();
+      const state=this.db.service;
+      if(state.offline) return response(200);
+      if(x.type==="admin" && (x.cmd || x.event) && x.sent && x.sent*1000<state.restoredAt) return response(200);
       if(business(x)) {
-        const state=this.db.service;
         if(paused(state,now)) return this.pauseResponse(x,now);
         // Telegram can deliver old updates after a manual or timed resume.
         if(x.sent && x.sent*1000<state.until) {
@@ -152,6 +155,7 @@ export class Engine extends Logic {
     const db=this.db, start=this.now();
     if(this.env.FREE_PLAN_CONFIRMED!=="yes" ||
        db.run("SELECT scope FROM config WHERE id=1").scope!==db.scope) return;
+    if(db.service.offline) return this.schedule("settle");
     let row=db.next();
     if(!row || row.due>start || this.resumeAt>start) return this.schedule("settle");
     // Alarm handlers have no pending watchdog on entry. Install one before I/O.
@@ -255,6 +259,7 @@ export class Engine extends Logic {
       if(role.retry || role.unknown) return retry(role.retry || 3);
       if(!role.ok) return fail("denied");
     }
+    if(x.type==="admin" && x.cmd==="/shutdown") return shutdown(this,row,x);
     if(control(x) || (x.type==="admin" && x.cmd==="/usage")) {
       const now=this.now();
       const text=x.cmd==="/usage" ? this.usage() : this.status(changeService(db,x,now),now);

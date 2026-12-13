@@ -9,6 +9,7 @@ const origin="https://tpchatbot.example.workers.dev";
 async function main() {
   const secret="e".repeat(32), setup="b".repeat(32);
   const convert = require("miniflare").convertV4MiniflareOptions || (x=>x);
+  let currentURL="";
   const mf=new Miniflare(convert({
     modules:["worker.js",...require("node:fs").readdirSync("src").map(f=>"src/"+f)]
       .map(f=>({type:"ESModule",path:path.resolve(f)})),compatibilityDate:"2025-10-01",
@@ -19,10 +20,14 @@ async function main() {
       const url=new URL(req.url);
       assert.equal(url.origin,"https://api.telegram.org");
       const method=url.pathname.split("/").pop();
-      calls.push([method,await req.json()]);
-      const result=["setWebhook","closeForumTopic","reopenForumTopic"].includes(method)?true:
+      const body=await req.json();
+      calls.push([method,body]);
+      if(method==="setWebhook") currentURL=body.url;
+      if(method==="deleteWebhook") currentURL="";
+      const result=["setWebhook","deleteWebhook","answerCallbackQuery","closeForumTopic","reopenForumTopic"].includes(method)?true:
         method==="getChatMember"?{user:{id:33},status:"administrator"}:
-        method==="getWebhookInfo"?{url:origin+"/webhook"}:
+        method==="getWebhookInfo"?{url:currentURL}:
+        method==="sendMessage"&&body.chat_id===33?{message_id:92,chat:{id:33,type:"private"}}:
         method==="forwardMessages"?[{message_id:81},{message_id:82}]:
         method==="createForumTopic"?{message_thread_id:32}:
         {message_id:77,message_thread_id:32,chat:{id:-100123}};
@@ -44,7 +49,7 @@ async function main() {
     assert.equal((await mf.dispatchFetch(origin+"/setup")).status,404);
     calls.length=0;
     console.log("PASS workerd: setup page, signed registration and Telegram URL confirmation");
-    const send=(data,auth=secret)=>mf.dispatchFetch("https://test.invalid/webhook",{
+    const send=(data,auth=secret)=>mf.dispatchFetch(origin+"/webhook",{
       method:"POST",headers:{"content-type":"application/json","x-telegram-bot-api-secret-token":auth},
       body:JSON.stringify(data)
     });
@@ -105,6 +110,36 @@ async function main() {
       assert.match(calls.at(-1)[1].text,/已确认/);
       assert.equal(calls.at(-1)[1].message_thread_id,undefined);
     }
+    const waitFor=async check=>{
+      for(let i=0;i<120&&!check();i++) await wait(50);
+      assert.ok(check());
+    };
+    assert.equal((await send({update_id:18,message:{message_id:18,chat:{type:"supergroup",id:-100123},
+      from:{id:33},text:"/shutdown"}})).status,200);
+    await waitFor(()=>calls.some(([,b])=>b.text?.includes("请发起人查看")));
+    const privatePrompt=calls.find(([m,b])=>m==="sendMessage"&&b.chat_id===33)[1];
+    const [[copy],[yes]]=privatePrompt.reply_markup.inline_keyboard;
+    assert.equal((await send({update_id:19,callback_query:{id:"19",from:{id:33},data:yes.callback_data,
+      message:{message_id:92,from:{id:555,is_bot:true},chat:{id:33,type:"private"},has_protected_content:true}}})).status,200);
+    await waitFor(()=>calls.some(([,b])=>b.text?.includes("已完全停服")));
+    assert.equal(currentURL,"");
+    assert.equal(calls.find(([m])=>m==="deleteWebhook")[1].drop_pending_updates,true);
+    const path=privatePrompt.text.match(/\/restore\/[0-9a-f]{32}/)[0];
+    const page=await mf.dispatchFetch(origin+path);
+    const stamp=(await page.text()).match(/const issued = "(\d+)"/)[1];
+    const signature=createHmac("sha256",copy.copy_text.text)
+      .update("tpchatbot:restore:v1|"+path.split("/").at(-1)+"|"+origin+"/webhook|"+stamp).digest("hex");
+    const recover=()=>mf.dispatchFetch(origin+path,{method:"POST",
+      headers:{Origin:origin,"X-Setup-Time":stamp,"X-Setup-Proof":signature}});
+    const recovered=await recover();
+    assert.equal(recovered.status,200,await recovered.text());
+    assert.equal(currentURL,origin+"/webhook");
+    assert.equal((await recover()).status,404);
+    assert.equal(calls.filter(([m])=>m==="setWebhook").at(-1)[1].drop_pending_updates,true);
+    assert.equal((await send({update_id:20,message:{message_id:20,from:a,chat,text:"again"}})).status,200);
+    await waitFor(()=>calls.filter(([m])=>m==="forwardMessage").length===2);
+    assert.equal(calls.filter(([m])=>m==="createForumTopic").length,1);
+    console.log("PASS workerd: private shutdown, confirmed deletion, signed recovery, original topic reused");
     console.log("PASS workerd: authenticated topic close and reopen with Telegram confirmation");
     console.log("PASS workerd: timed pause, webhook notice, status, resume");
     console.log("PASS workerd + SQLite DO: webhook, duplicate, quiz, callback, topic, pending forward, album alarm");

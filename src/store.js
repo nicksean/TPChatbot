@@ -122,13 +122,19 @@ export class Store {
   }
 
   admit(x,inline,onWait) {
-    const sig=x.type==="answer" ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid;
+    const sig=x.cb ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid;
     if(this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig)) {
       if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
       return "duplicate";
     }
     const maintenance=protectedCommand(x);
     return this.tx(m=>{
+      if(x.cmd==="/shutdown") {
+        const prompt=m.shutdownRequest;
+        if(x.cb && (!prompt || prompt.uid!==x.uid || prompt.mid!==x.mid || prompt.nonce!==x.nonce ||
+           prompt.target!==x.target || prompt.expires<=this.now())) return "limited";
+        if(!x.cb && (x.mid<=(m.shutdownMid||0) || x.mid<=(m.service?.mid||0))) return "limited";
+      }
       if((m.pending||0)>=LIMITS.queue+(maintenance?8:0)) throw new BudgetError();
       if(m.api>=LIMITS.api) throw new BudgetError(true);
       const limited=maintenance && intakeLimit(m,this.sql.databaseSize);

@@ -2,7 +2,7 @@ export const control = x => x.type==="admin" && ["/pause","/resume","/status"].i
 // Only these commands can draw from the common reserve. Never grant it to
 // replies, trust changes, unbans or topic reopens.
 export const protectedCommand = x => x.type==="admin" &&
-  (control(x) || ["/ban","/close","/usage","/cleanup","/recover"].includes(x.cmd));
+  (control(x) || ["/shutdown","/ban","/close","/usage","/cleanup","/recover"].includes(x.cmd));
 export const paused = (state,now) => state.until===-1 || state.until>now;
 
 export function business(x) {

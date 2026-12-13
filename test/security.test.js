@@ -6,7 +6,7 @@ import { Engine,webhook } from "../src/bot.js";
 import { question } from "../src/logic.js";
 import { questions } from "../src/questions.js";
 import { telegram } from "../src/edge.js";
-import { register } from "../src/setup.js";
+import { register, restore } from "../src/setup.js";
 import { DAY } from "../src/store.js";
 import { runInNewContext } from "node:vm";
 import { createHmac } from "node:crypto";
@@ -47,12 +47,13 @@ function rig(legacy=false) {
   state.restart();
   env.BOT={idFromName:n=>n,get:()=>({fetch:async(url,init)=>{
     state.stubCalls++;
+    if(url.startsWith("https://internal/restore/")) return restore(state.bot,new Request(url,init));
     if(url==="https://internal/setup") return register(state.bot,new Request(url,init));
     return state.bot.accept(JSON.parse(init.body));
   }})};
   state.request=async(data,opts={})=>{
     const auth=opts.auth??env.WEBHOOK_SECRET;
-    const res=await webhook(new Request("https://test.invalid"+(opts.path||"/webhook"),{
+    const res=await webhook(new Request((opts.origin||"https://test.invalid")+(opts.path||"/webhook"),{
       method:opts.method||"POST",headers:{"content-type":opts.content||"application/json",
         "X-Telegram-Bot-Api-Secret-Token":auth||""},body:opts.method==="GET"?undefined:
         typeof data==="string"?data:JSON.stringify(data)}),env);
@@ -1273,4 +1274,225 @@ test("ordinary traffic and trust grants cannot borrow from reserved queue slots"
   assert.equal(await h.send(h.admin(81,"/ban")),200);
   assert.ok(h.db.user(11).ban);
   assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).reserved,1);
+});
+
+function stopRig(base=origin) {
+  const h=rig();
+  h.url=base+"/webhook";
+  h.override=(method,b)=>{
+    const special=h.intercept?.(method,b);
+    if(special) return special;
+    if(method==="getWebhookInfo") return {ok:true,result:{url:h.url}};
+    if(method==="deleteWebhook") {h.url="";return {ok:true,result:true};}
+    if(method==="setWebhook") {h.url=b.url;return {ok:true,result:true};}
+  };
+  h.post=async data=>{const status=await h.request(data,{origin:base});await h.pump();return status;};
+  h.ask=async()=>{
+    await h.post(h.admin(0,"/shutdown"));
+    const message=h.calls.filter(c=>c.method==="sendMessage"&&c.chat_id===33).at(-1);
+    assert.ok(message?.text.includes("完全停服确认"));
+    const [[copy],[yes,no]]=message.reply_markup.inline_keyboard;
+    const path=message.text.match(/\/restore\/[0-9a-f]{32}/)[0];
+    const mid=JSON.parse(h.db.run("SELECT usage FROM config").usage).shutdownRequest.mid;
+    const callback=(data= yes.callback_data,uid=33)=>{
+      const q=h.answer(uid,{mid,token:"0".repeat(32),correct:0});
+      q.callback_query.message.has_protected_content=true;
+      q.callback_query.data=data;return q;
+    };
+    return {path,code:copy.copy_text.text,callback,yes:yes.callback_data,no:no.callback_data};
+  };
+  h.stop=async()=>{const prompt=await h.ask();await h.post(prompt.callback());return prompt;};
+  return h;
+}
+function restoreRequest(h,prompt,opts={}) {
+  const path=opts.path??prompt.path, base=opts.base??origin;
+  const time=String(opts.time??Date.now());
+  const proof=createHmac("sha256",opts.code??prompt.code).update("tpchatbot:restore:v1|"+
+    path.split("/").at(-1)+"|"+base+"/webhook|"+time).digest("hex");
+  return webhook(new Request(base+path,{method:"POST",headers:{
+    Origin:opts.origin??base,"X-Setup-Time":time,"X-Setup-Proof":proof},body:opts.body}),h.env);
+}
+test("shutdown requires a direct General command and private, same-actor confirmation",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const fwd=h.admin(0,"/shutdown");fwd.message.forward_origin={};
+  for(const bad of [h.admin(81,"/shutdown"),h.admin(0,"/shutdown",99),h.pm(33,42,"","/shutdown"),
+    fwd,h.admin(0,"/shutdown confirm")]) await h.post(bad);
+  assert.equal(h.stubCalls,0);
+  const p=await h.ask();
+  assert.equal(h.count("deleteWebhook"),0);
+  assert.match(p.code,/^[a-f0-9]{32}$/);
+  assert.ok(!h.calls.some(c=>c.chat_id<0 && (c.text?.includes(p.code)||c.text?.includes(p.path))));
+  assert.ok(!h.db.run("SELECT usage FROM config").usage.includes(p.code));
+  const wrong=p.callback();wrong.callback_query.message.message_id++;
+  const other=p.callback();other.callback_query.message.from.id=123;
+  const group=p.callback();group.callback_query.message.chat={type:"supergroup",id:-100123};
+  for(const bad of [wrong,other,group,p.callback(p.yes,44),p.callback("sd:y:"+"0".repeat(32))])
+    await h.post(bad);
+  assert.equal(h.count("deleteWebhook"),0);
+  await h.post(p.callback(p.no));await h.post(p.callback());
+  assert.equal(h.count("deleteWebhook"),0);
+  const old=await h.ask();h.advance(60001);await h.post(old.callback());
+  assert.equal(h.count("deleteWebhook"),0);
+  const next=await h.ask();h.roles.delete(33);await h.post(next.callback());
+  assert.equal(h.count("deleteWebhook"),0);
+});
+test("no confirmed private delivery or changed webhook means no shutdown",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.intercept=(m,b)=>m==="sendMessage" && b.chat_id===33?{ok:false}:null;
+  await h.post(h.admin(0,"/shutdown"));
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).shutdownRequest,undefined);
+  h.intercept=null;
+  const old=await h.ask(),latest=await h.ask();
+  await h.post(old.callback());assert.equal(h.count("deleteWebhook"),0);
+  h.url="https://other.example.org/webhook";
+  await h.post(latest.callback());
+  assert.equal(h.count("deleteWebhook"),0);
+  assert.equal(h.db.service.offline,undefined);
+});
+test("shutdown persists, invalidates queued albums, keeps users and disables resume and installation",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.seed(11,81);h.seed(12,82);await h.post(h.admin(82,"/ban"));
+  await h.post(h.pm(11,1,"album"));
+  await h.post(h.pm(13,1));
+  const old=h.db.user(13).challenge;
+  const p=await h.ask();h.restart();const yes=p.callback();
+  await h.post(yes);await h.post(yes);
+  assert.equal(h.count("deleteWebhook"),1);
+  assert.equal(h.calls.find(c=>c.method==="deleteWebhook").drop_pending_updates,true);
+  assert.equal(h.db.service.offline.phase,"stopped");
+  assert.equal(h.url,"");assert.equal(h.db.next(),undefined);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+  assert.equal(h.db.user(11).thread,81);assert.equal(h.db.user(11).verified,"trusted");
+  assert.equal(h.db.user(12).ban,true);
+  assert.equal(h.db.user(13).challenge,undefined);
+  h.restart();h.advance(DAY);const n=h.calls.length;
+  await h.post(h.admin(0,"/resume"));await h.post(h.pm(11,2));await h.post(h.answer(13,old));
+  await h.bot.drain();assert.equal(h.calls.length,n);
+  assert.equal((await setupRequest(h.env)).status,404);
+  assert.equal((await webhook(new Request(origin+"/"),h.env)).status,404);
+  delete h.env.SETUP_SECRET;h.env.DISABLE_WEBHOOK_SETUP="yes";
+  assert.equal((await restoreRequest(h,p)).status,200);
+  assert.equal(h.url,origin+"/webhook");assert.equal(h.db.service.offline,undefined);
+  assert.deepEqual(h.calls.find(c=>c.method==="setWebhook").drop_pending_updates,true);
+  h.restart();h.advance(1000);
+  assert.equal((await restoreRequest(h,p)).status,404);
+  await h.post(h.pm(11,3));await h.post(h.pm(12,3));
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[3]);
+  assert.equal(h.count("setWebhook"),1);
+});
+test("restore page binds proof to operation, time, URL and exact shutdown and never transmits the code",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.stop(),n=h.stubCalls;
+  const res=await webhook(new Request(origin+p.path),h.env);
+  assert.equal(res.status,200);
+  const html=await res.text();
+  assert.ok(!html.includes(p.code)&&!html.includes(h.env.WEBHOOK_SECRET));
+  assert.match(html,/丢弃停服期间/);
+  for(const opts of [{code:h.env.SETUP_SECRET},{code:"0".repeat(32)},{time:h.now()-60001},
+    {origin:"https://wrong.invalid"},{body:"data"},{base:"https://other.example.workers.dev"}])
+    assert.equal((await restoreRequest(h,p,opts)).status,403);
+  assert.equal(h.stubCalls,n);
+  const nodes={target:{textContent:origin+"/webhook"},register:{},secret:{value:p.code},result:{}};
+  const browserFetch=async(path,init)=>{
+    assert.equal(path,p.path);
+    assert.ok(!JSON.stringify(init).includes(p.code));
+    return webhook(new Request(origin+path,{...init,headers:{...init.headers,Origin:origin}}),h.env);
+  };
+  runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1],
+    {document:{getElementById:id=>nodes[id]},crypto:globalThis.crypto,TextEncoder,fetch:browserFetch});
+  await Promise.all([nodes.register.onclick(),nodes.register.onclick()]);
+  assert.equal(nodes.secret.value,"");assert.equal(nodes.register.textContent,"已恢复服务");
+  assert.equal(h.count("setWebhook"),1);
+});
+test("shutdown and restore survive unknown delete, failed registration, concurrent posts and mismatch",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.intercept=m=>m==="deleteWebhook"?{unknown:true}:null;
+  const p=await h.stop();
+  assert.equal(h.db.service.offline.phase,"uncertain");
+  assert.match(h.calls.at(-1).text,/未能确认/);
+  h.intercept=m=>m==="setWebhook"?{retry:90}:null;
+  const now=h.now();
+  assert.equal((await restoreRequest(h,p)).status,429);
+  h.restart();h.advance(61000);assert.equal((await restoreRequest(h,p)).status,429);
+  h.advance(30000);h.intercept=null;
+  const results=await Promise.all(Array.from({length:4},()=>restoreRequest(h,p)));
+  assert.equal(results.filter(r=>r.status===200).length,1);
+  assert.equal(h.count("setWebhook"),2);
+  assert.equal((await restoreRequest(h,p,{time:now})).status,403);
+  const newer=await h.stop();
+  assert.equal((await restoreRequest(h,p)).status,404);
+  h.url="https://other.example.org/webhook";
+  assert.equal((await restoreRequest(h,newer)).status,409);
+  assert.ok(h.db.service.offline);
+});
+test("removed admin cannot restore, owner needs a new unused installation key",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.stop();h.roles.delete(33);
+  assert.equal((await restoreRequest(h,p)).status,403);h.advance(61000);
+  const owner={path:"/restore/owner",code:h.env.SETUP_SECRET};
+  assert.equal((await restoreRequest(h,owner)).status,404);
+  h.env.SETUP_SECRET=owner.code="d".repeat(32);
+  assert.equal((await restoreRequest(h,owner)).status,200);
+  h.restart();
+  assert.equal((await setupRequest(h.env)).status,404);
+  assert.equal(h.count("setWebhook"),1);
+});
+test("shutdown and confirmation share reserve limits and cannot exceed API headroom",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  h.db.tx(m=>m.received=2000);
+  const p=await h.ask();
+  h.db.tx(m=>m.api=7996);
+  await h.post(p.callback());
+  assert.equal(h.count("deleteWebhook"),0);
+  assert.equal(h.db.service.offline,undefined);
+  assert.equal(JSON.parse(h.db.run("SELECT usage FROM config").usage).reserved,2);
+});
+
+test("custom-domain restoration stays pinned, refuses unverified registration and remains recoverable",async t=>{
+  const base="https://bot.example.org",h=stopRig(base);t.mock.method(Date,"now",h.now);
+  h.env.WEBHOOK_ORIGIN=base;
+  const p=await h.stop();
+  assert.equal((await restoreRequest(h,p)).status,400);
+  assert.equal((await restoreRequest(h,p,{base,time:h.now()-1000})).status,403);
+  h.intercept=m=>m==="getWebhookInfo" && h.count("setWebhook")?{ok:true,result:{url:""}}:null;
+  assert.equal((await restoreRequest(h,p,{base})).status,502);
+  assert.ok(h.db.service.offline);
+  h.intercept=null;h.restart();h.advance(61000);
+  assert.equal((await restoreRequest(h,p,{base})).status,200);
+  assert.equal(h.url,base+"/webhook");
+});
+test("interrupted stop stays locked across restarts and releases its recovery lease without alarms",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.ask();
+  let fail=false;
+  const sql=h.ctx.storage.sql,exec=sql.exec.bind(sql);
+  sql.exec=(query,...args)=>{
+    if(fail && query.startsWith("UPDATE config")) {fail=false;throw Error("commit interrupted");}
+    return exec(query,...args);
+  };
+  h.intercept=m=>{if(m==="deleteWebhook")fail=true;};
+  await h.post(p.callback());h.restart();
+  assert.equal(h.db.service.offline.phase,"stopping");
+  assert.equal(h.url,"");
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+  assert.equal((await restoreRequest(h,p)).status,429);
+  h.advance(61000);assert.equal((await restoreRequest(h,p)).status,200);
+  assert.equal(h.count("deleteWebhook"),1);
+});
+test("a removed admin cannot invalidate a live private confirmation and duplicate callbacks do not delete twice",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.ask();h.roles.delete(44);
+  await h.post(h.admin(0,"/shutdown",44));
+  await Promise.all([h.request(p.callback(),{origin}),h.request(p.callback(),{origin})]);
+  await h.pump();assert.equal(h.count("deleteWebhook"),1);
+  assert.equal(h.db.service.offline.phase,"stopped");
+});
+test("a scheduled retry from an older shutdown prompt cannot beat a newer cancellation",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  const p=await h.ask();
+  h.intercept=m=>m==="getChatMember"?{retry:2}:null;
+  await h.post(p.callback());h.intercept=null;
+  await h.post(p.callback(p.no));h.advance(2100);await h.pump();
+  assert.equal(h.count("deleteWebhook"),0);
+  assert.equal(h.db.service.offline,undefined);
 });
