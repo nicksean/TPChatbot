@@ -6,7 +6,7 @@ preview_urls = false
 [vars]
 # For the confirmed Workers Free account only. Does not change account billing.
 FREE_PLAN_CONFIRMED = "yes"
-# Required runtime secrets are listed in .env.example. Missing values disable intake.
+# See .env.example for secret names. Remove SETUP_SECRET after verifying installation.
 LEGACY_MODE = "fresh"
 
 [[durable_objects.bindings]]

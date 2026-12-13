@@ -1,4 +1,3 @@
-import {readFileSync} from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -492,15 +491,24 @@ test("batch responses reject duplicate IDs or contradictory routing without repl
   }
 });
 
-test("offline installer creates two separate random hex secrets without network access",()=>{
-  const html=readFileSync(new URL("../Install.html",import.meta.url),"utf8");
-  const nodes=Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(([,id])=>[id,{}]));
-  runInNewContext(html.split("<script>")[1].split("</script>")[0],
-    {document:{getElementById:id=>nodes[id]},crypto:globalThis.crypto});
-  nodes.generate.onclick();
-  for(const id of ["secret","setup"]) assert.match(nodes[id].value,/^[0-9a-f]{32}$/);
-  assert.notEqual(nodes.secret.value,nodes.setup.value);
-  assert.equal(nodes.generate.disabled,true);
+test("removing the installation secret closes setup without DO calls and keeps authenticated delivery",async()=>{
+  const h=rig();installed(h);
+  const secret=h.env.SETUP_SECRET;
+  const res=await setupRequest(h.env);
+  assert.equal(res.status,200);
+  assert.match(await res.text(),/删除 SETUP_SECRET/);
+  delete h.env.SETUP_SECRET;
+  h.override=null;
+  h.restart();
+  const before=h.stubCalls;
+  for(const path of ["/","/setup","/restore/owner"])
+    assert.equal((await webhook(new Request(origin+path),{...h.env})).status,404);
+  assert.equal((await setupRequest({...h.env},{secret})).status,404);
+  assert.equal(h.stubCalls,before);
+  h.seed(11,81);
+  assert.equal(await h.request(h.pm(11,1),{auth:secret}),403);
+  assert.equal(await h.send(h.pm(11,2)),200);
+  assert.equal(h.count("forwardMessage"),1);
 });
 test("empty stream accepted by setup, non-empty stream with false zero length rejected",async()=>{
   const h=rig();installed(h);
@@ -1432,10 +1440,45 @@ test("removed admin cannot restore, owner needs a new unused installation key",a
   const owner={path:"/restore/owner",code:h.env.SETUP_SECRET};
   assert.equal((await restoreRequest(h,owner)).status,404);
   h.env.SETUP_SECRET=owner.code="d".repeat(32);
-  assert.equal((await restoreRequest(h,owner)).status,200);
+  const restored=await restoreRequest(h,owner);
+  assert.equal(restored.status,200);
+  assert.match(await restored.text(),/删除 SETUP_SECRET/);
   h.restart();
+  assert.equal((await restoreRequest(h,owner)).status,404);
   assert.equal((await setupRequest(h.env)).status,404);
+  delete h.env.SETUP_SECRET;
+  h.restart();
+  const before=h.stubCalls;
+  assert.equal((await restoreRequest(h,owner)).status,404);
+  assert.equal(h.stubCalls,before);
   assert.equal(h.count("setWebhook"),1);
+});
+test("restoration credentials cannot cross shutdowns, including after key rotation and restart",async t=>{
+  const h=stopRig();t.mock.method(Date,"now",h.now);
+  delete h.env.SETUP_SECRET;
+  const first=await h.stop();
+  assert.equal((await restoreRequest(h,first)).status,200);
+  h.advance(DAY);h.restart();
+  const second=await h.stop();
+  assert.equal((await restoreRequest(h,first)).status,404);
+  assert.equal((await restoreRequest(h,second,{code:first.code})).status,403);
+  h.env.WEBHOOK_SECRET="a".repeat(32);
+  h.restart();
+  assert.equal((await restoreRequest(h,second)).status,403);
+  const owner={path:"/restore/owner",code:"d".repeat(32)};
+  h.env.SETUP_SECRET=owner.code;
+  assert.equal((await restoreRequest(h,owner)).status,200);
+  delete h.env.SETUP_SECRET;
+  h.advance(DAY);h.restart();
+  const third=await h.stop();
+  h.env.SETUP_SECRET=owner.code;
+  h.restart();
+  assert.equal((await restoreRequest(h,owner)).status,404);
+  assert.ok(h.db.service.offline);
+  assert.equal(h.count("setWebhook"),2);
+  delete h.env.SETUP_SECRET;
+  assert.equal((await restoreRequest(h,third)).status,200);
+  assert.equal(h.count("setWebhook"),3);
 });
 test("shutdown and confirmation share reserve limits and cannot exceed API headroom",async t=>{
   const h=stopRig();t.mock.method(Date,"now",h.now);

@@ -6,7 +6,7 @@
 
 支持文字、图片、语音、文件与相册。机器人在 Cloudflare Workers 上完成答题验证、权限检查和消息转发，无需接入第三方大模型。全新安装使用 **Workers Free 和一个 SQLite 型 Durable Object（DO）**，无需 D1、KV 或自建服务器。
 
-[普通用户使用说明](./USER_GUIDE.md) · [开始安装](#github-一键连接部署) · [安装验收](#安装验收) · [常见问题](#常见问题) · [管理员指令](#管理员指令) · [完全停服与网页恢复](#完全停服与网页恢复) · [用量与隐私](#用量与隐私)
+[普通用户使用说明](./USER_GUIDE.md) · [开始安装](#github-一键连接部署) · [安装验收](#安装验收) · [密钥轮换与泄露应急](./SECURITY.md) · [常见问题](#常见问题) · [管理员指令](#管理员指令) · [完全停服与网页恢复](#完全停服与网页恢复) · [用量与隐私](#用量与隐私)
 
 ## 如何联系管理员
 
@@ -47,10 +47,10 @@
 | 阶段 | 在哪里操作 | 完成标志 |
 | --- | --- | --- |
 | [1. 准备机器人和管理群](#准备机器人和管理群) | Telegram | 已取得 Token、管理群 ID 和管理员个人 ID |
-| [2. 生成两把密钥](#生成两把密钥) | 本地安装助手 | 已分别保存消息密钥和安装密钥 |
+| [2. 在项目外准备密钥](#在项目外准备密钥) | 可信密码管理器 | 已分别保存消息密钥和安装密钥 |
 | [3. 部署 Worker](#部署-worker) | Cloudflare 与 GitHub | 生产部署成功，已配置 5 个 Secrets 和 `BOT` 绑定 |
 | [4. 一键注册 Webhook](#一键注册-webhook) | 自己的 Worker 首页 | 显示注册成功，再次打开首页返回 404 |
-| [5. 验收](#安装验收) | Telegram | 私聊消息进入话题，话题回复能送回私聊 |
+| [5. 安装验收](#安装验收) | Telegram 与 Cloudflare | 双向收发正常，已删除 `SETUP_SECRET` 并重新部署 |
 
 ### 准备机器人和管理群
 
@@ -72,11 +72,12 @@
 
 参考 [创建 Telegram 机器人](https://core.telegram.org/bots/tutorial)、[管理话题权限](https://core.telegram.org/bots/api#createforumtopic)、[群 ID 换算](https://core.telegram.org/api/bots/ids)和 [Telegram 导出字段](https://core.telegram.org/import-export)。
 
-### 生成两把密钥
+### 在项目外准备密钥
 
-1. 在本仓库点击 **Code → Download ZIP**，解压后用浏览器打开根目录的 [Install.html](./Install.html)。GitHub 文件预览只显示源码。已有可信的密码管理器也可以直接生成密钥，跳过下载。
-2. 点击 **本地生成两把独立的 32 位随机十六进制密钥**。每把使用 16 字节随机数，只含 `0–9` 和 `a–f`。按字段名分别保存，关闭页面前确认已保存。
-3. 对照下表备齐 5 个值。所有示例仅说明格式，部署时换成自己的值。不要在 GitHub 仓库、构建变量或 `.env.example` 中填写真实值。
+1. 使用可信的独立密码管理器，设置字符集为 `0–9` 和 `a–f`，长度为 **32 个字符**。分别随机生成并保存 `WEBHOOK_SECRET` 和 `SETUP_SECRET`。两次独立生成，禁止复用、截取或相互推算。
+2. 对照下表备齐 5 个运行时 Secret。其中 `SETUP_SECRET` 仅在安装时临时配置，验收后删除。项目不提供密钥生成工具，直接从下方 GitHub 入口部署即可。
+
+> **严禁将真实密钥、Bot Token 或恢复凭据保存到 GitHub 仓库（包括私有仓库）或部署日志。** `.env.example` 保持空值，构建变量、部署命令和 `wrangler.toml` 中均不得填写凭据。发生误传请立即按[管理员应急步骤](./SECURITY.md#凭据泄露应急处置)处理。
 
 | Cloudflare 运行时 Secret | 填什么 | 部署后还要在哪里输入 |
 | --- | --- | --- |
@@ -86,7 +87,7 @@
 | `WEBHOOK_SECRET` | 第一把密钥，用于验证 Telegram 发来的请求 | 无，Worker 注册时自动交给 Telegram |
 | `SETUP_SECRET` | 第二把密钥，必须与第一把不同 | 仅在自己部署的 Worker 注册页输入 |
 
-> **两个页面用途不同。** 本地 `Install.html` 用于生成密钥及打开部署入口。部署后的 Worker 首页用于注册 Webhook。两个页面都不需要输入 Bot Token。
+> 仅在自己部署的正式 Worker 注册页输入 `SETUP_SECRET`。网页不会要求输入 Bot Token 或 `WEBHOOK_SECRET`。
 
 ### 部署 Worker
 
@@ -138,16 +139,16 @@
 <summary>可选设置 · 自定义域名、禁用注册入口与免验证期</summary>
 
 - 使用已绑定的自定义域名时，先设置 `WEBHOOK_ORIGIN` 为完整 HTTPS 来源，例如 `https://bot.example.com`，不含路径、端口或末尾斜杠。部署后仅从该域名注册。
-- 验收通过后，可删除 **`SETUP_SECRET`** 并部署，或设置 `DISABLE_WEBHOOK_SETUP=yes`，让新实例直接跳过安装状态查询。**保留 `WEBHOOK_SECRET`**，消息接收仍需要它。
+- 可额外设置 `DISABLE_WEBHOOK_SETUP=yes` 禁用安装和部署者恢复入口。此开关不会删除密钥，仍需完成下方清理步骤。
 - `VERIFIED_DAYS` 可设为 7 至 30 的整数，默认 30。它控制下一次答题通过后的免验证天数。
-- Git 自动部署时，将上述非敏感变量写入 `wrangler.toml` 的 `[vars]`。Token 和两把密钥始终保存在 Cloudflare Secrets。
+- Git 自动部署时，将上述非敏感变量写入 `wrangler.toml` 的 `[vars]`。运行时凭据只配置在 Cloudflare Secrets。
 
 </details>
 
 <details>
 <summary>备用方式 · 仅在不使用网页时运行本地脚本</summary>
 
-备用脚本直接调用 Telegram，无法写入网页安装锁。使用此方式时请先删除 `SETUP_SECRET` 或设置 `DISABLE_WEBHOOK_SETUP=yes` 并部署。PowerShell 脚本仅适用于正式的 `workers.dev` 域名。在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
+备用脚本直接调用 Telegram，无法写入网页安装锁。使用此方式时无需配置 `SETUP_SECRET`。若已配置，先删除并部署。若本地没有源码，请在仓库选择 **Code → Download ZIP** 并解压。PowerShell 脚本仅适用于正式的 `workers.dev` 域名。在本地解压目录打开 **PowerShell 7**，执行以下命令。脚本只与 Telegram 官方 API 通信，不需要 Cloudflare API Token。
 
 ```powershell
 pwsh -NoProfile -File ./tools/Register-Webhook.ps1
@@ -169,6 +170,12 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 | 可选，用另一账号通过验证后发送相册 | 两个账号对应不同话题，相册与回复均发往各自会话 |
 | 可选，在测试话题执行 `/ban`，测试拦截，再执行 `/unban` | 封禁期间停止转发，解封后重新验证 |
 
+**验收通过后必须删除临时安装密钥**
+
+1. 打开 **Workers & Pages → 生产 Worker → Settings → Variables and Secrets → Edit**，仅删除 `SETUP_SECRET`，点击 **Deploy**。保留 `BOT_TOKEN`、`WEBHOOK_SECRET`、`SUPERGROUP_ID`、`ADMIN_IDS` 和原 `BOT` 绑定。
+2. 确认最新版本已生效，生产环境列表中已无 `SETUP_SECRET`。注册锁会让首页提前返回 404，**单看 404 无法确认密钥已删除**。
+3. 重新打开首页和 `/setup` 应返回 404，再用原话题测试双向收发。清理密码管理器中的临时值和剪贴板。日常部署无需重新添加安装密钥。
+
 ### 常见问题
 
 | 现象 | 处理方法 |
@@ -185,7 +192,7 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 
 **已用 `/shutdown` 停服时**，使用[专用恢复页](#完全停服与网页恢复)。普通安装入口和备用注册脚本都无法解除本地停服状态。
 
-**其他情况确需重新注册时**，先核实当前回调与收发情况。将 `SETUP_SECRET` 替换为全新随机值，移除禁用开关并部署，再从正式首页注册。旧安装密钥不能重复使用，每个 UTC 日最多确认一次网页注册。只更换安装密钥不会改变消息认证密钥。
+**其他情况确需重新注册时**，先核实当前回调与收发情况。在项目外独立生成全新 `SETUP_SECRET` 并配置，移除禁用开关并部署，再从正式首页注册。旧安装密钥不能重复使用，每个 UTC 日最多确认一次网页注册。只更换安装密钥不会改变消息认证密钥。验收后再次删除安装密钥并部署。详见[密钥轮换](./SECURITY.md#密钥轮换)。
 
 ## 管理员指令
 
@@ -238,7 +245,7 @@ pwsh -NoProfile -File ./tools/Register-Webhook.ps1
 3. 系统再次核验发起人的管理员权限，重新注册 Webhook，丢弃停服期间积压的更新，并核对回调地址。成功后恢复码失效，旧页面即使能打开也无法再次恢复。该流程独立于首次安装锁，无需重新部署或重新设置 `SETUP_SECRET`。
 4. 显示「服务已恢复」后等一秒，发送 `/status` 并测试原话题收发。恢复不会重置当天用量。若返回 429 或未确认，至少等待 60 秒或 Telegram 指定的更长时间后刷新再试。检测到其他 Webhook 地址时会拒绝覆盖。
 
-**恢复资料丢失或发起人已离职**　由 Cloudflare 部署者在生产环境设置一把**全新、从未使用过的 32 位小写十六进制** `SETUP_SECRET`，与停服前的安装密钥不同。若设置了 `DISABLE_WEBHOOK_SETUP=yes`，先移除并重新部署。访问正式域名的 `/restore/owner`，输入这把新密钥并点击恢复。成功后建议删除 `SETUP_SECRET` 再部署。不要删除原 DO、改变机器人或管理群 ID。若更换过 `WEBHOOK_SECRET`，原私聊恢复码也会失效，应使用此方式。
+**恢复资料丢失或发起人已离职**　由 Cloudflare 部署者在项目外独立生成并在生产环境设置一把**全新、从未使用过的 32 位小写十六进制** `SETUP_SECRET`，与停服前的安装密钥不同。若设置了 `DISABLE_WEBHOOK_SETUP=yes`，先移除并重新部署。访问正式域名的 `/restore/owner`，输入这把新密钥并点击恢复。此凭据仅可成功恢复一次。验收后必须删除 `SETUP_SECRET` 再部署。不要删除原 DO、改变机器人或管理群 ID。若更换过 `WEBHOOK_SECRET`，原私聊恢复码也会失效，应使用此方式。
 
 **用量边界**　完全停服保留 Worker 和恢复网页。Telegram 确认注销后停止主动推送，外部网页访问仍可能产生请求。恢复页的 GET 请求不访问 DO，提交时先在 Worker 校验签名。注销和恢复操作受 Telegram API 与 SQL 预算保护。若已耗尽硬额度，需要等待额度恢复。
 

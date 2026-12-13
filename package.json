@@ -16,10 +16,10 @@
         "description": "在 [BotFather](https://t.me/BotFather) 发送 /newbot，粘贴完整 Token，不加 bot 前缀。"
       },
       "WEBHOOK_SECRET": {
-        "description": "消息认证密钥，使用安装助手生成 32 位随机小写十六进制字符串。请勿填入注册网页。"
+        "description": "消息认证密钥，在项目外用可信密码管理器独立生成 32 位随机小写十六进制字符串。严禁写入 GitHub 仓库或部署日志。"
       },
       "SETUP_SECRET": {
-        "description": "独立的一次性安装密钥，使用安装助手另生成 32 位随机小写十六进制字符串，部署后在 Worker 首页输入。"
+        "description": "独立的一次性安装密钥，在项目外另行随机生成 32 位小写十六进制字符串。仅在自己的生产 Worker 注册页使用，验收后务必删除此 Secret 并部署。"
       },
       "ADMIN_IDS": {
         "description": "群主或管理员的个人数字 ID。多人用英文逗号分隔，不加空格，不填 @用户名。"

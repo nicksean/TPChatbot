@@ -142,6 +142,7 @@ function enabled(env) {
   return env.DISABLE_WEBHOOK_SETUP!=="yes" && /^[0-9a-f]{32}$/.test(env.SETUP_SECRET || "") &&
     env.SETUP_SECRET!==env.WEBHOOK_SECRET?.toLowerCase();
 }
+const cleanupNotice = "验收后务必在 Cloudflare 删除 SETUP_SECRET 并重新部署，保留 WEBHOOK_SECRET。";
 const closed = () => reply("Not found",404);
 const unavailable = () => reply("无法核实安装状态。请先检查机器人收发和 Worker 配置。",503);
 
@@ -257,7 +258,7 @@ async function install(bot,request) {
   const info=await bot.api(env,"getWebhookInfo",{});
   if (!info.ok || info.result?.url!==target) return uncertain();
   finish("done");
-  return reply("注册成功，安装入口已关闭。请私聊机器人，完成答题后在管理群中测试回复。",200);
+  return reply("注册成功，安装入口已关闭。请私聊机器人并测试话题回复。" + cleanupNotice,200);
 }
 
 // The random path identifies one stop. The separately delivered code never
@@ -373,6 +374,7 @@ export async function restore(bot,request) {
     });
     bot.installStatus=null;
     bot.noticeUntil.clear();
-    return reply("服务已恢复，已核对 Webhook。恢复凭据已失效。请等一秒后测试收发，使用 /status 查看接收额度。",200);
+    return reply("服务已恢复，已核对 Webhook。恢复凭据已失效。请等一秒后测试收发，使用 /status 查看接收额度。" +
+      (owner ? cleanupNotice : ""),200);
   } finally { bot.restoring=false; }
 }
