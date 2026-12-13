@@ -1,92 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
-import { Engine,webhook } from "../src/bot.js";
+import { rig, readyResult } from "./fixture.js";
+import { webhook } from "../src/bot.js";
 import { question } from "../src/logic.js";
 import { questions } from "../src/questions.js";
 import { telegram } from "../src/edge.js";
-import { register, restore } from "../src/setup.js";
 import { DAY } from "../src/store.js";
 import { runInNewContext } from "node:vm";
 import { createHmac } from "node:crypto";
-
-function readyResult(method,body) {
-  if(method==="getMe") return {is_bot:true,id:555};
-  if(method==="getChat") return {id:-100123,type:"supergroup",is_forum:true};
-  if(method==="getChatMember" && body.user_id===555)
-    return {user:{id:555,is_bot:true},status:"administrator",can_manage_topics:true};
-  if(method==="getChatAdministrators")
-    return [33,44].map(id=>({user:{id,is_bot:false},status:"administrator"}));
-}
-function rig(legacy=false) {
-  const raw=new DatabaseSync(":memory:");
-  let time=1800000000000, alarm=null, seq=0, topic=100, fixture=0;
-  const sql={databaseSize:0,exec(s,...args) {
-    const stmt=raw.prepare(s);
-    const rows=stmt.all(...args);
-    return {toArray:()=>rows,rowsRead:rows.length,rowsWritten:/^(INSERT|UPDATE|DELETE)/i.test(s)?
-      raw.prepare("SELECT changes() AS n").get().n:0};
-  }};
-  const ctx={pending:[],waitUntil(p){this.pending.push(p);},storage:{
-    sql,async getAlarm(){return alarm;},async setAlarm(at){alarm=at;},async deleteAlarm(){alarm=null;},
-    transactionSync(f) {
-      raw.exec("BEGIN");
-      try {const result=f();raw.exec("COMMIT");return result;}
-      catch(e){raw.exec("ROLLBACK");throw e;}
-    }
-  }};
-  const env={BOT_TOKEN:"555:"+"X".repeat(32),SUPERGROUP_ID:"-100123",ADMIN_IDS:"33,44",
-    SETUP_SECRET:"b".repeat(32),WEBHOOK_SECRET:"X".repeat(42),LEGACY_MODE:legacy?"import":"fresh",FREE_PLAN_CONFIRMED:"yes"};
-  const calls=[],roles=new Set([33,44]);
-  const state={calls,roles,env,raw,ctx,advance:ms=>time+=ms,now:()=>time,stubCalls:0};
-  const api=async(env,method,body)=>{
-    calls.push({method,...body});
-    const special=state.override?.(method,body);
-    if(special) return special;
-    const ready=readyResult(method,body);
-    if(ready) return {ok:true,result:ready};
-    if(method==="getChatMember") return {ok:true,result:{user:{id:body.user_id},
-      status:roles.has(body.user_id)?"administrator":"member"}};
-    if(["closeForumTopic","reopenForumTopic"].includes(method)) return {ok:true,result:true};
-    if(method==="createForumTopic") return {ok:true,result:{message_thread_id:++topic}};
-    const one=()=>({message_id:++fixture,chat:{id:body.chat_id},message_thread_id:body.message_thread_id});
-    return {ok:true,result:body.message_ids?body.message_ids.map(one):one()};
-  };
-  state.restart=()=>{state.bot=new Engine(ctx,env,state.now,api);state.db=state.bot.db;};
-  state.restart();
-  env.BOT={idFromName:n=>n,get:()=>({fetch:async(url,init)=>{
-    state.stubCalls++;
-    if(url.startsWith("https://internal/restore/") || url.startsWith("https://internal/migrate/")) return restore(state.bot,new Request(url,init));
-    if(url==="https://internal/setup") return register(state.bot,new Request(url,init));
-    return state.bot.accept(JSON.parse(init.body));
-  }})};
-  state.request=async(data,opts={})=>{
-    const auth=opts.auth??env.WEBHOOK_SECRET;
-    const res=await webhook(new Request((opts.origin||"https://test.invalid")+(opts.path||"/webhook"),{
-      method:opts.method||"POST",headers:{"content-type":opts.content||"application/json",
-        "X-Telegram-Bot-Api-Secret-Token":auth||""},body:opts.method==="GET"?undefined:
-        typeof data==="string"?data:JSON.stringify(data)}),env);
-    state.lastResponse=res;
-    return res.status;
-  };
-  state.pump=async()=>{
-    await Promise.all(ctx.pending.splice(0));
-    for(let i=0;i<10&&state.db.next()?.due<=time;i++) await state.bot.drain();
-  };
-  state.send=async data=>{const code=await state.request(data);await state.pump();return code;};
-  state.pm=(uid,mid,group="",text="private-sample")=>({update_id:++seq,message:{
-    from:{id:uid},message_id:mid,chat:{type:"private",id:uid},text,media_group_id:group}});
-  state.admin=(thread,text,actor=33,group="")=>({update_id:++seq,message:{
-    from:{id:actor},message_id:seq,chat:{type:"supergroup",id:-100123},text,
-    message_thread_id:thread,media_group_id:group}});
-  state.answer=(uid,c,choice=c.correct)=>({update_id:++seq,callback_query:{id:String(seq),from:{id:uid},
-    data:"v:"+c.token+":"+choice,message:{from:{id:555},message_id:c.mid,chat:{type:"private",id:uid}}}});
-  state.seed=(uid,thread)=>state.db.tx(()=>state.db.save({uid,thread,verified:"trusted",
-    ban:false,closed:false,epoch:1,albums:{},pending:[]}));
-  state.count=name=>calls.filter(c=>c.method===name).length;
-  state.failures=()=>raw.prepare("SELECT phase FROM tasks WHERE due IS NULL").all().map(r=>r.phase);
-  return state;
-}
 
 test("entry: route, verb, auth, config, size, type, shape; no storage work",async()=>{
   const h=rig(),x=h.pm(11,1);
@@ -2113,4 +2034,160 @@ test("diagnostics honor Telegram retry_after even across cold starts and never s
   h.advance(61000);h.restart();h.intercept=null;
   await h.post(probe(h));assert.equal(h.count("getChat"),1);
   h.advance(60000);await h.post(probe(h));assert.equal(h.count("sendMessage"),1);
+});
+
+test("edge state follows secret, allowlist, group and plan changes before duplicate handling",async()=>{
+  const h=rig(), old=h.env.WEBHOOK_SECRET;
+  h.seed(11,81);
+  const msg=h.pm(11,1);
+  await h.send(msg);
+  h.env.WEBHOOK_SECRET="a".repeat(old.length);
+  assert.equal(await h.request(msg,{auth:old}),403);
+  assert.equal(await h.request(msg),200);
+  assert.equal(h.stubCalls,2);
+  assert.equal(h.count("forwardMessage"),1);
+  h.env.ADMIN_IDS="44";
+  await h.send(h.admin(81,"/ban",33));
+  assert.equal(h.stubCalls,2);
+  assert.equal(h.db.user(11).ban,false);
+  h.env.SUPERGROUP_ID="invalid";
+  assert.equal(await h.request(msg),503);
+  h.env.SUPERGROUP_ID="-100123";
+  h.env.FREE_PLAN_CONFIRMED="no";
+  assert.equal(await h.request(msg),503);
+});
+
+test("bounded readers handle split UTF-8, malformed bytes and undeclared overflow in both directions",async t=>{
+  const h=rig(), encode=s=>new TextEncoder().encode(s);
+  const stream=chunks=>new ReadableStream({start(c){for(const chunk of chunks)c.enqueue(chunk);c.close();}});
+  const send=chunks=>webhook(new Request("https://test.invalid/webhook",{method:"POST",duplex:"half",
+    headers:{"Content-Type":"application/json","X-Telegram-Bot-Api-Secret-Token":h.env.WEBHOOK_SECRET},
+    body:stream(chunks)}),h.env);
+  h.seed(11,81);
+  assert.equal((await send([encode('{"text":"'),new Uint8Array([255]),encode('","update_id":1}')])).status,400);
+  assert.equal((await send([new Uint8Array(262144),new Uint8Array(1)])).status,413);
+  assert.equal(h.stubCalls,0);
+  const chunks=Array.from(encode(JSON.stringify(h.pm(11,1,"","中文🚀"))),n=>Uint8Array.of(n));
+  assert.equal((await send(chunks)).status,200);
+  await h.pump();
+  assert.equal(h.count("forwardMessage"),1);
+  let response=[new Uint8Array(524288),new Uint8Array(1)];
+  t.mock.method(globalThis,"fetch",async()=>new Response(stream(response)));
+  assert.ok((await telegram(h.env,"sendMessage",{})).unknown);
+  response=Array.from(encode('{"ok":true,"result":"成功"}'),n=>Uint8Array.of(n));
+  assert.equal((await telegram(h.env,"sendMessage",{})).result,"成功");
+});
+
+test("committed mutes skip SQL across Workers, survive restart and expire without blocking admin controls",async()=>{
+  const h=rig();h.seed(33,81);
+  const pm=i=>h.bot.accept({type:"private",uid:33,mid:i,update:i,botId:"555"});
+  await pm(1);await h.pump();
+  for(let i=2;i<=6;i++) await pm(i);
+  const ops=h.db.operations;
+  h.advance(500);
+  assert.equal((await pm(7)).headers.get("X-Bucket-Wait"),"599500");
+  assert.equal((await h.bot.accept({type:"answer",uid:33,cb:"7",update:8,botId:"555"}))
+    .headers.get("X-Bucket-Wait"),"599500");
+  assert.equal(h.db.operations,ops);
+  assert.equal((await h.bot.accept({type:"private",uid:33,mid:10,update:10,botId:"777"})).status,403);
+  await h.bot.accept({type:"admin",uid:33,cmd:"/status",mid:11,update:11,botId:"555"});
+  await h.pump();
+  assert.equal(h.count("sendMessage"),1);
+  h.restart();
+  h.advance(599499);
+  assert.equal((await pm(12)).headers.get("X-Bucket-Wait"),"1");
+  assert.ok(h.db.operations>0);
+  h.advance(1);
+  await pm(13);await h.pump();
+  assert.equal(h.count("forwardMessage"),2);
+});
+
+test("uncommitted flood penalties do not poison the DO cache",async()=>{
+  const h=rig();h.seed(11,81);
+  const pm=i=>h.bot.accept({type:"private",uid:11,mid:i,update:i});
+  await pm(1);await h.pump();
+  for(let i=2;i<=5;i++) await pm(i);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  sql.exec=(s,...args)=>{
+    if(s.startsWith("UPDATE config")) throw Error("rollback");
+    return exec(s,...args);
+  };
+  assert.equal((await pm(6)).status,503);
+  sql.exec=exec;
+  assert.equal(h.db.quiet(11),false);
+  h.advance(2000);await pm(7);await h.pump();
+  assert.equal(h.count("forwardMessage"),2);
+});
+
+test("batch collection binds one DELETE, caps repairs, rolls back cursor and resumes without skipping",()=>{
+  const h=rig();
+  h.db.tx(()=>{
+    for(let uid=1;uid<=25;uid++) h.db.run("INSERT INTO users VALUES(?,NULL,?)",uid,
+      JSON.stringify({uid,verified:0,albums:{},pending:[]}));
+    for(let uid=26;uid<=52;uid++) h.db.save({uid,verified:0,ban:uid===27,albums:{},pending:[]});
+  });
+  h.advance(31*DAY);
+  h.db.collect(true);
+  assert.equal(config(h).sweep,24);
+  assert.equal(h.db.user(25).lastActive,undefined);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  let deletes=0,fail=true;
+  sql.exec=(s,...args)=>{
+    if(s.startsWith("DELETE FROM users")) {
+      deletes++;
+      assert.equal(args.length,23);
+      assert.equal(s.match(/[?]/g).length,23);
+    }
+    if(fail && s.startsWith("UPDATE config")) throw Error("rollback");
+    return exec(s,...args);
+  };
+  assert.throws(()=>h.db.collect(true),/rollback/);
+  assert.equal(config(h).sweep,24);assert.ok(h.db.user(26));
+  fail=false;h.db.collect(true);
+  assert.equal(deletes,2);
+  assert.equal(config(h).gcStats.removed,23);
+  sql.exec=exec;
+  h.restart();h.db.collect(true);
+  assert.equal(config(h).gcStats.removed,3);
+  assert.ok(h.db.user(27).ban);assert.equal(h.db.user(25).lastActive,h.now());
+  assert.equal(h.db.user(52),undefined);
+});
+
+test("SQL work threshold yields between complete sends and alarm resumes once in order",async()=>{
+  const h=rig();h.seed(11,81);
+  const ids=Array.from({length:16},(_,i)=>i+1);
+  h.db.tx(()=>{
+    for(const mid of ids) h.db.push({type:"send",actor:0,uid:11,thread:81,epoch:1,ids:[mid]});
+  });
+  const before=h.db.operations;
+  await h.bot.drain();
+  const sent=h.count("forwardMessage");
+  assert.ok(sent>0 && sent<16);
+  assert.ok(h.db.operations-before>=128);
+  assert.equal(config(h).pending,16-sent);
+  assert.equal(h.db.next().phase,"ready");
+  const alarm=await h.ctx.storage.getAlarm();
+  assert.ok(alarm>h.now());
+  h.advance(alarm-h.now());await h.ctx.storage.deleteAlarm();h.restart();
+  await h.bot.drain();
+  assert.deepEqual(h.calls.map(c=>c.message_id),ids);
+  assert.equal(config(h).pending,0);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("first ordinary message after resume persists the cleared buffers before fast routing",async()=>{
+  const h=rig();h.seed(11,81);
+  h.db.tx(()=>{
+    const u=h.db.user(11);
+    u.pending=[{mid:201}];u.albums.previous={ids:[202]};
+    h.db.save(u);
+  });
+  await h.send(h.admin(0,"/pause"));
+  await h.send(h.admin(0,"/resume"));
+  h.advance(2000);
+  await h.send(h.pm(11,203));
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[203]);
+  const raw=h.db.user(11,true);
+  assert.equal(raw.serviceEpoch,h.db.service.epoch);
+  assert.deepEqual(raw.pending,[]);assert.deepEqual(raw.albums,{});
 });

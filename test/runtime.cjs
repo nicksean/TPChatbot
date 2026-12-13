@@ -60,6 +60,10 @@ async function main() {
     const a={id:9},chat={id:9,type:"private"};
     const msg={update_id:1,message:{message_id:3,from:a,chat,text:"sample"}};
     assert.equal((await send(msg,"")).status,403);
+    const malformed=await mf.dispatchFetch(origin+"/webhook",{method:"POST",
+      headers:{"content-type":"application/json","x-telegram-bot-api-secret-token":secret},
+      body:Uint8Array.of(34,255,34)});
+    assert.equal(malformed.status,400);
     assert.equal((await send(msg)).status,200);
     assert.equal((await send(msg)).status,200);
     for(let i=0;i<100&&!calls.length;i++) await wait(50);

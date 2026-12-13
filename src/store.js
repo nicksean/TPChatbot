@@ -34,6 +34,7 @@ export class Store {
     this.sql=ctx.storage.sql;
     this.now=now;
     this.outsideReads=0;
+    this.operations=0;
     this.loaded=new WeakMap();
     this.scope=env.BOT_TOKEN.split(":")[0]+":"+env.SUPERGROUP_ID+":"+env.LEGACY_MODE;
     for (const ddl of [
@@ -70,6 +71,7 @@ export class Store {
   }
 
   run(sql,...args) {
+    this.operations++;
     const cursor=this.sql.exec(sql,...args);
     const rows=cursor.toArray();
     if(this.meter) {
@@ -87,7 +89,8 @@ export class Store {
   // These are local circuit breakers; only the provider enforces account-wide quotas.
   // Explicit scopes are limited to setup, migration and diagnostic accounting.
   tx(fn,ingress=false,expectedScope=this.scope,preflight=false) {
-    return this.ctx.storage.transactionSync(()=>{
+    let idle;
+    const committed=this.ctx.storage.transactionSync(()=>{
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
@@ -114,11 +117,16 @@ export class Store {
         }
         m.read++;
         m.write+=2;
+        this.operations++;
         this.sql.exec("UPDATE config SET usage=? WHERE id=1",encode(m));
         this.outsideReads-=extra;
+        idle=m.pending===0;
         return result;
       } finally { this.meter=null; }
     });
+    // Hint only after commit. Alarm settlement always re-reads the actual queue.
+    this.idleHint=idle;
+    return committed;
   }
 
   // Token buckets with fractional refill, all updates in the same SQLite transaction.
@@ -144,18 +152,18 @@ export class Store {
   quiet(uid,onWait) {
     const row=this.run("SELECT value FROM rates WHERE id=?","flood:"+uid);
     const remaining=(row && JSON.parse(row.value).until || 0)-this.now();
-    if(remaining>0) onWait?.(remaining);
+    if(remaining>0) onWait?.(remaining,true);
     return remaining>0;
   }
   allowPrivate(x,onWait) {
     const id="flood:"+x.uid,now=this.now();
     const row=this.run("SELECT value,stamp FROM rates WHERE id=?",id);
     const v=row?JSON.parse(row.value):{hits:[],left:45};
-    if(v.until>now) { onWait?.(v.until-now); return false; }
+    if(v.until>now) { onWait?.(v.until-now,true); return false; }
     // A rejected album should cost one strike, not ten.
     if(v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update ||
        (x.group && hit[3]===x.group && now-hit[2]<2000))) return false;
-    v.hits=v.hits.filter(hit=>now-hit[2]<10000);
+    if(v.hits.length) v.hits=v.hits.filter(hit=>now-hit[2]<10000);
     const album=x.group && v.group===x.group && now-v.at<2000 && v.items<10;
     v.left=row?Math.min(45,v.left+Math.max(0,now-row.stamp)*45/60000):45;
     const accepted=v.left>=1 && (v.at===undefined || now-v.at>=2000 || album);
@@ -168,7 +176,7 @@ export class Store {
       if(v.hits.length>=5) {
         v.until=now+600000;
         v.hits=[];
-        onWait?.(600000);
+        onWait?.(600000,true);
       }
     }
     this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
@@ -180,8 +188,11 @@ export class Store {
     // Telegram may reuse update IDs and private message IDs on another bot.
     const prefix=this.service.generation ? this.service.generation+"|" : "";
     const sig=prefix+(x.cb ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid);
-    if(this.run("SELECT 1 FROM seen WHERE (update_id=? AND substr(sig,1,?)=?) OR sig=?",
-       x.update,prefix.length,prefix,sig)) {
+    const seen=prefix ?
+      this.run("SELECT 1 FROM seen WHERE (update_id=? AND substr(sig,1,?)=?) OR sig=?",
+        x.update,prefix.length,prefix,sig) :
+      this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig);
+    if(seen) {
       if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
       return "duplicate";
     }
@@ -268,7 +279,15 @@ export class Store {
     return true;
   }
   user(uid,raw=false) {
-    const row=this.run("SELECT thread,data FROM users WHERE uid=?",uid);
+    return this.decodeUser(uid,this.run("SELECT thread,data FROM users WHERE uid=?",uid),raw);
+  }
+  byThread(thread) {
+    const row=this.run("SELECT uid,thread,data FROM users WHERE thread=?",thread);
+    if(!row) return;
+    const user=this.decodeUser(row.uid,row);
+    if(user.thread===thread) return user;
+  }
+  decodeUser(uid,row,raw=false) {
     if(!row) return;
     let user;
     try { user=JSON.parse(row.data); } catch { throw new InvalidUser(); }
@@ -286,6 +305,7 @@ export class Store {
     // Invalidate old buffers lazily, without a table sweep or touching trust/ban.
     const epoch=this.service.epoch||0;
     if(!raw && (user.serviceEpoch||0)!==epoch) {
+      row.normalized=true;
       user.pending=[];
       user.albums={};
       delete user.challenge;
@@ -293,6 +313,10 @@ export class Store {
       user.serviceEpoch=epoch;
     }
     return user;
+  }
+  stableMapping(u) {
+    const row=this.loaded.get(u);
+    return u.thread && u.lastActive && row?.thread===u.thread && !row.normalized;
   }
   inheritedBan(u) {
     return u?.ban && !u.thread && this.loaded.get(u)?.retired!==undefined;
@@ -342,30 +366,39 @@ export class Store {
       if(this.scope.endsWith(":fresh") && (manual || urgent || !m.sweepAt || now>=m.sweepAt)) {
         // The existing UNIQUE(thread) index also orders NULL entries by rowid (uid).
         const batch=pressure ? 96 : 48;
+        const expired=[];
+        let changes=0;
+        this.operations++;
         const cursor=this.sql.exec("SELECT uid,data FROM users WHERE thread IS NULL AND uid>? ORDER BY uid LIMIT ?",m.sweep||0,batch);
         const rows=cursor.toArray();
         m.read+=cursor.rowsRead;
         for(const row of rows) {
+          // Bound both deletes and legacy timestamp repairs. Resume at the first unread row.
+          if(changes>=24) break;
           scanned++;
           m.sweep=row.uid;
           let u;
           try { u=JSON.parse(row.data); } catch { continue; }
           if(!u || u.uid!==row.uid || u.thread || u.ban) continue;
           if(m.service?.generation && u.generation!==m.service.generation) {
-            if(u.lastActive && u.lastActive<=now-30*DAY) {
-              this.run("DELETE FROM users WHERE uid=? AND thread IS NULL",row.uid);
-              if(++removed===24) break;
+            if(Number.isSafeInteger(u.lastActive) && u.lastActive>0 && u.lastActive<=now-30*DAY) {
+              expired.push(row.uid);
+              changes++;
             }
             continue;
           }
           if(u.closed || u.creating ||
              u.verified==="trusted" || u.verified>now || u.blockedUntil>now ||
              u.cooldown>now || u.challenge?.until>now) continue;
-          if(!u.lastActive) { u.lastActive=now; this.save(u); continue; }
-          if(!Number.isSafeInteger(u.lastActive) || u.lastActive>now-30*DAY) continue;
-          this.run("DELETE FROM users WHERE uid=? AND thread IS NULL",row.uid);
-          if(++removed===24) break;
+          if(!u.lastActive) { u.lastActive=now; this.save(u); changes++; continue; }
+          if(!Number.isSafeInteger(u.lastActive) || u.lastActive<0 || u.lastActive>now-30*DAY) continue;
+          expired.push(row.uid);
+          changes++;
         }
+        // Selection and deletion share this transaction. Bind all IDs, including retired users.
+        removed=expired.length;
+        if(removed) this.run("DELETE FROM users WHERE thread IS NULL AND uid IN ("+
+          expired.map(()=>"?").join(",")+")",...expired);
         if(scanned===rows.length && rows.length<batch) m.sweep=0;
         m.sweepAt=now+(m.sweep || pressure ? 300000 : 3600000);
         m.gcStats={at:now,scanned,removed};

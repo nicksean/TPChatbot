@@ -29,6 +29,7 @@ export class Logic {
   // Import only a frozen, dedicated KV namespace. Never refresh an imported row.
   async load(uid,thread) {
     const db=this.db, kv=this.env.TOPIC_MAP, legacy=this.env.LEGACY_MODE==="import";
+    if(thread && !legacy) return db.byThread(thread);
     if(thread) {
       uid=db.lookup(thread);
       if(!uid && legacy) {
@@ -85,9 +86,9 @@ export class Logic {
     const u=this.db.user(x.uid);
     // Start new challenges only in the pump, after any storage backoff.
     if(u?.ban) return true;
-    if(!u || (!trusted(u,this.now()) && !(u.challenge?.until>this.now()))) return false;
-    this.incoming(u,x);
-    this.db.save(u);
+    const now=this.now();
+    if(!u || (!trusted(u,now) && !(u.challenge?.until>now))) return false;
+    if(this.incoming(u,x)!=="routed") this.db.save(u);
     return true;
   }
 
@@ -112,6 +113,12 @@ export class Logic {
     if(u.cooldown>now) return;
     if(!trusted(u,now) && !u.challenge && u.pending.length) expire(u);
     if(!x.start) {
+      // Avoid rebuilding an empty buffer and serializing an unchanged account.
+      // Newly imported mappings and epoch resets must still be saved.
+      if(!x.group && !u.pending.length && !u.creating && trusted(u,now) && db.stableMapping(u)) {
+        this.route(u,x);
+        return "routed";
+      }
       if(u.pending.length>=(trusted(u,now)?10:5)) {
         if(x.group && !trusted(u,now)) {
           if(db.take("albumFull:"+u.uid,1,60000)) {

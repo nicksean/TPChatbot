@@ -19,17 +19,33 @@ export function configured(env,skipGroup=false) {
     (env.LEGACY_MODE === "fresh" || (env.LEGACY_MODE === "import" && env.TOPIC_MAP));
 }
 
-function matches(a, b) {
-  if (!a || a.length !== b.length || !/^[\w-]+$/.test(a)) return false;
-  const enc = new TextEncoder(), x = enc.encode(a), y = enc.encode(b);
-  if (crypto.subtle.timingSafeEqual) return crypto.subtle.timingSafeEqual(x,y);
+const encoder=new TextEncoder();
+const decoder=new TextDecoder("utf-8",{fatal:true});
+function edgeState(env) {
+  const c=recent.get(env);
+  if(c && c.token===env.BOT_TOKEN && c.secret===env.WEBHOOK_SECRET &&
+     c.adminIds===env.ADMIN_IDS && c.group===env.SUPERGROUP_ID && c.mode===env.LEGACY_MODE &&
+     c.binding===env.BOT && c.map===env.TOPIC_MAP && env.FREE_PLAN_CONFIRMED==="yes") return c;
+  if(!configured(env,true)) return;
+  const state={token:env.BOT_TOKEN,secret:env.WEBHOOK_SECRET,expected:encoder.encode(env.WEBHOOK_SECRET),
+    adminIds:env.ADMIN_IDS,admins:new Set(env.ADMIN_IDS.split(",")),group:env.SUPERGROUP_ID,
+    groupValid:validGroup(env.SUPERGROUP_ID),mode:env.LEGACY_MODE,binding:env.BOT,map:env.TOPIC_MAP,
+    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),until:0};
+  recent.set(env,state);
+  return state;
+}
+
+function matches(a, expected) {
+  if (!a || a.length !== expected.length || !/^[\w-]+$/.test(a)) return false;
+  const x = encoder.encode(a);
+  if (crypto.subtle.timingSafeEqual) return crypto.subtle.timingSafeEqual(x,expected);
   let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ expected[i];
   return diff === 0;
 }
 
 // Only pass identifiers and the small set of supported control fields to storage.
-function normalize(u, env) {
+function normalize(u, env, cache) {
   const q = u.callback_query, m = q ? q.message : u.message;
   if (!m || !id(m.message_id) || !m.chat || (!q && m.has_protected_content)) return;
   const actor = q ? q.from : m.from;
@@ -40,14 +56,14 @@ function normalize(u, env) {
   if (q) {
     const stop=typeof q.data==="string" && /^(sd|mg):([yn]):([0-9a-f]{32})$/.exec(q.data);
     if(stop) {
-      if(!priv || !env.ADMIN_IDS.split(",").includes(String(uid)) ||
-         m.from?.id!==Number(env.BOT_TOKEN.split(":")[0]) || typeof q.id!=="string" ||
+      if(!priv || !cache.admins.has(String(uid)) ||
+         m.from?.id!==Number(cache.botId) || typeof q.id!=="string" ||
          !/^[\w-]{1,128}$/.test(q.id)) return;
       return {type:"admin",cmd:stop[1]==="mg"?"/migrate":"/shutdown",uid,mid,cb:q.id,action:stop[2],nonce:stop[3]};
     }
     const match = typeof q.data === "string" && /^v:([0-9a-f]{32}):([0-3])$/.exec(q.data);
     if (m.has_protected_content || !priv || !match || typeof q.id !== "string" || !/^[\w-]{1,128}$/.test(q.id) ||
-        m.from?.id !== Number(env.BOT_TOKEN.split(":")[0])) return;
+        m.from?.id !== Number(cache.botId)) return;
     return {type:"answer", uid, mid, cb:q.id, token:match[1], choice:Number(match[2])};
   }
   if (!priv && (m.chat.type !== "supergroup" || String(m.chat.id) !== env.SUPERGROUP_ID)) return;
@@ -61,7 +77,7 @@ function normalize(u, env) {
   const indirect=m.forward_origin || m.is_automatic_forward || m.forward_date || m.forward_from ||
     m.forward_from_chat || m.forward_sender_name || m.via_bot || m.sender_business_bot || m.business_connection_id;
   if(help || probe) {
-    if(!sent || !env.ADMIN_IDS.split(",").includes(String(uid)) || group || indirect ||
+    if(!sent || !cache.admins.has(String(uid)) || group || indirect ||
        (probe?.[1] && !id(Number(probe[1])))) return;
     return {type:"diagnose",help,uid,mid,sent,task:probe?.[1]?Number(probe[1]):undefined};
   }
@@ -69,7 +85,7 @@ function normalize(u, env) {
     if (!content || (text.startsWith("/") && text !== "/start")) return;
     return {type:"private",uid,mid,sent,group,start:text === "/start"};
   }
-  if (!env.ADMIN_IDS.split(",").includes(String(uid))) return;
+  if (!cache.admins.has(String(uid))) return;
   const thread = m.message_thread_id ?? 0;
   const recovery = /^\/recover ([1-9]\d{0,15})$/.exec(text);
   const pause = /^\/pause(?: ([1-9]\d{0,5}))?$/.exec(text);
@@ -81,7 +97,7 @@ function normalize(u, env) {
   if(migration) {
     const nextBot=migration[1] ? Number(migration[1]) : null;
     if(thread>1 || env.LEGACY_MODE!=="fresh" ||
-       (nextBot!==null && (!id(nextBot) || nextBot===Number(env.BOT_TOKEN.split(":")[0])))) return;
+       (nextBot!==null && (!id(nextBot) || nextBot===Number(cache.botId)))) return;
     return {type:"admin",uid,mid,sent,cmd:"/migrate",nextBot};
   }
   if (cmd==="/shutdown" || cmd==="/usage" || pause || cmd==="/resume" || cmd==="/status") {
@@ -112,32 +128,22 @@ export async function webhook(request, env) {
   }
   if (url.pathname !== "/webhook") return reject(404);
   if (request.method !== "POST") return reject(405);
-  if (!configured(env,true)) return reject(503);
-  if (!matches(request.headers.get("x-telegram-bot-api-secret-token"),env.WEBHOOK_SECRET)) return reject(403);
+  const cache=edgeState(env);
+  if (!cache) return reject(503);
+  if (!matches(request.headers.get("x-telegram-bot-api-secret-token"),cache.expected)) return reject(403);
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") || "")) return reject(415);
-  if (Number(request.headers.get("content-length")) > MAX_BODY) return reject(413);
   let u;
-  try {
-    const reader = request.body.getReader(), decoder = new TextDecoder("utf-8",{fatal:true});
-    let bytes = 0, body = "";
-    for (;;) {
-      const {value,done} = await reader.read();
-      if (done) break;
-      if ((bytes += value.byteLength) > MAX_BODY) {
-        reader.cancel().catch(()=>{});
-        return reject(413);
-      }
-      body += decoder.decode(value,{stream:true});
-    }
-    u = JSON.parse(body + decoder.decode());
-  } catch { return reject(400); }
+  try { u=await boundedJSON(request,MAX_BODY); }
+  catch(e) { return reject(e instanceof BodyTooLarge ? 413 : 400); }
   if (!Number.isSafeInteger(u?.update_id) || u.update_id < 0 || (u.message && u.callback_query)) return reject(400);
+  const duplicate=cache.ids.get(u.update_id)>Date.now();
+  if(duplicate && cache.groupValid) return ok();
   const text=typeof u.message?.text==="string" ? u.message.text.trim() : "";
   const addressed=/^(\/[a-z]+)@([a-zA-Z0-9_]{5,32})(?= |$)/.exec(text);
   if(addressed) u.message.text=addressed[1]+text.slice(addressed[0].length);
-  const item = normalize(u, env);
-  if(item?.type!=="diagnose" && !validGroup(env.SUPERGROUP_ID)) return reject(503);
-  if (!item) return ok();
+  const item = normalize(u, env, cache);
+  if(item?.type!=="diagnose" && !cache.groupValid) return reject(503);
+  if (!item || duplicate) return ok();
   if(addressed) item.recipient=addressed[2].toLowerCase();
   if(item.type==="diagnose") {
     const now=Date.now();
@@ -149,14 +155,7 @@ export async function webhook(request, env) {
     if(!item.target || url.search) return ok();
   }
   try {
-    let cache=recent.get(env);
-    const botId=env.BOT_TOKEN.split(":")[0];
-    if(cache?.botId!==botId) {
-      cache={botId,ids:new Map(),buckets:new Map(),until:0};
-      recent.set(env,cache);
-    }
-    const now=Date.now();
-    if(cache.ids.get(u.update_id)>now) return ok();
+    const botId=cache.botId, now=Date.now();
     // Only cache a *confirmed* empty DO bucket. Never cache access grants.
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
@@ -187,21 +186,32 @@ export async function webhook(request, env) {
   } catch { return reject(503); }
 }
 
-async function apiResponse(r) {
-  const max=512*1024;
+class BodyTooLarge extends Error {}
+// Both directions enforce the actual byte count, even without Content-Length.
+// Decode once, synchronously. No streaming decoder state is shared between requests.
+async function boundedJSON(r,max) {
   if(Number(r.headers.get("content-length"))>max) {
     r.body?.cancel().catch(()=>{});
-    throw Error("response size");
+    throw new BodyTooLarge();
   }
-  const reader=r.body.getReader(), decoder=new TextDecoder("utf-8",{fatal:true});
-  let bytes=0, data="";
+  const reader=r.body.getReader();
+  let bytes=0, data;
   try {
     for(;;) {
       const {done,value}=await reader.read();
-      if(done) return JSON.parse(data+decoder.decode());
-      bytes+=value.byteLength;
-      if(bytes>max) throw Error("response size");
-      data+=decoder.decode(value,{stream:true});
+      if(done) return JSON.parse(decoder.decode(data?.length===bytes ? data : data?.subarray(0,bytes)));
+      const end=bytes+value.byteLength;
+      if(end>max) throw new BodyTooLarge();
+      if(!data) data=value;
+      else {
+        if(end>data.length) {
+          const buffer=new Uint8Array(Math.min(max,Math.max(1024,end,data.length*2)));
+          buffer.set(data);
+          data=buffer;
+        }
+        data.set(value,bytes);
+      }
+      bytes=end;
     }
   } catch(e) {
     reader.cancel().catch(()=>{});
@@ -226,7 +236,7 @@ export async function telegram(env, method, body) {
       r.body?.cancel().catch(()=>{});
       return {unknown:true};
     }
-    const j=await apiResponse(r);
+    const j=await boundedJSON(r,512*1024);
     if (r.ok && j.ok === true) return {ok:true, result:j.result};
     if (j.ok!==false || j.error_code>=500) return {unknown:true};
     if (r.status === 429 || j.error_code === 429) {

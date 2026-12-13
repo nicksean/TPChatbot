@@ -8,6 +8,9 @@ export {webhook} from "./edge.js";
 
 class OutboundBusy extends Error {}
 const response = status => new Response(null,{status});
+const waiting = ms => new Response(null,{headers:{"X-Bucket-Wait":String(ms)}});
+// Work estimate, independent of network latency. Never interrupt a delivery in progress.
+const BATCH_SQL=128;
 export class Engine extends Logic {
   constructor(ctx,env,now=Date.now,api=telegram) {
     super();
@@ -18,6 +21,7 @@ export class Engine extends Logic {
     this.api=api;
     this.db=new Store(ctx,env,now);
     this.noticeUntil=new Map();
+    this.mutedUntil=new Map();
   }
   // Serialize alarm changes. Always read the head after awaiting storage so
   // a concurrent admission cannot be stranded by a stale "queue empty" decision.
@@ -97,6 +101,11 @@ export class Engine extends Logic {
       if((x.botId || state.generation) && x.botId!==this.env.BOT_TOKEN.split(":")[0]) return response(403);
       if(state.cutover && x.sent && x.sent*1000<=state.cutover) return response(200);
       if(x.type==="admin" && (x.cmd || x.event) && x.sent && x.sent*1000<state.restoredAt) return response(200);
+      if(x.type==="private" || x.type==="answer") {
+        const until=this.mutedUntil.get(x.uid);
+        if(until>now) return waiting(until-now);
+        if(until!==undefined) this.mutedUntil.delete(x.uid);
+      }
       if(business(x)) {
         if(paused(state,now)) return this.pauseResponse(x,now);
         // Telegram can deliver old updates after a manual or timed resume.
@@ -115,7 +124,7 @@ export class Engine extends Logic {
       if(!maintenance && !(this.pressureCheck>now) && this.db.sql.databaseSize>=LIMITS.pressure) {
         this.pressureCheck=this.gc=this.db.collect();
       }
-      let wait=0;
+      let wait=0, muted=false;
       const status=this.db.admit(x,item=>{
         try { return this.inlinePrivate(item); }
         catch(e) {
@@ -123,9 +132,16 @@ export class Engine extends Logic {
           if(e instanceof InvalidUser) return false;
           throw e;
         }
-      },ms=>{wait=ms;});
-      const accepted=()=>wait ? new Response(null,{headers:{"X-Bucket-Wait":String(wait)}}) : response(200);
-      if(status==="limited") return accepted();
+      },(ms,flood)=>{wait=ms;muted=flood;});
+      const accepted=()=>wait ? waiting(wait) : response(200);
+      if(status==="limited") {
+        // Remember only committed automatic penalties. A miss always falls back to SQLite.
+        if(muted && wait>0 && wait<=600000) {
+          if(this.mutedUntil.size>=512) this.mutedUntil.delete(this.mutedUntil.keys().next().value);
+          this.mutedUntil.set(x.uid,now+wait);
+        }
+        return accepted();
+      }
       if(status==="handled") {
         if(!this.gc || this.gc<=this.now()) this.gc=this.db.collect();
         return accepted();
@@ -157,7 +173,7 @@ export class Engine extends Logic {
     return this.running;
   }
   async pump(covered) {
-    const db=this.db, start=this.now();
+    const db=this.db, start=this.now(), startOps=db.operations;
     if(this.env.FREE_PLAN_CONFIRMED!=="yes" ||
        db.run("SELECT scope FROM config WHERE id=1").scope!==db.scope) return;
     if(db.service.offline) return this.schedule("settle");
@@ -170,6 +186,9 @@ export class Engine extends Logic {
       // /cleanup runs a single explicit batch only after the live role check.
       if(row.due!==0 && (!this.gc || start>=this.gc)) this.gc=db.collect();
       for(let i=0;i<16 && this.now()-start<12000;i++) {
+        // Shared DO work (including concurrent intake) can only shorten the batch.
+        // The final settle below schedules the remaining head, including priority jobs.
+        if(i && (db.idleHint || db.operations-startOps>=BATCH_SQL)) break;
         if(i) row=db.next();
         if(!row || row.due>this.now()) break;
         try { await this.step(row); }
@@ -308,7 +327,7 @@ export class Engine extends Logic {
         db.finish(row);
         if(x.type==="private") {
           if(db.inheritedBan(u) || (u.lastActive && (u.ban || (u.cooldown>this.now() && !u.closed)))) return;
-          this.incoming(u,x);
+          if(this.incoming(u,x)==="routed") return;
         } else if(x.type==="answer") {
           if(!this.answer(u,x)) return;
         } else this.manage(u,x);
