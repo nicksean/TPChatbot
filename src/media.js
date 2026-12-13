@@ -52,8 +52,8 @@ export function admitMedia(v,m,x,now,eligible,onBlock,verified) {
     // A single oversize selection may have many trailing group identifiers.
     // Do not punish it repeatedly, or write a rate row per rejected item.
     if(x.group && !group && a.tailUntil>now) {
-      onBlock("group",MEDIA.period);
-      return null;
+      onBlock("group",MEDIA.period,"groups");
+      return "tail";
     }
     if(x.group) a.tailUntil=now+MEDIA.window;
     a.hits.push([x.mid,x.update,now,x.group||""]);

@@ -1,4 +1,4 @@
-import {quote} from "./feedback.js";
+import {quote,outcome} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
 import {MEDIA} from "./media.js";
@@ -232,8 +232,12 @@ export class Logic {
 
   manage(u,x) {
     const db=this.db;
+    const cancelBuffered=()=>{
+      if(u.pending.length) outcome(db,u.uid,"【未转发】会话状态已改变，暂存的 "+u.pending.length+" 项已取消。",u.pending[0].mid);
+    };
     if(x.event) {
       if(x.mid>(u.lastControl||0)) {
+        cancelBuffered();
         u.lastControl=x.mid;
         u.closed=x.event==="closed";
         expire(u);
@@ -252,10 +256,13 @@ export class Logic {
     }
     if(x.mid<=(u.lastControl||0)) return;
     u.lastControl=x.mid;
+    cancelBuffered();
     expire(u);
+    if((x.cmd==="/trust" || x.cmd==="/reset") && u.cooldown>this.now())
+      u.rejectBefore=this.now();
     switch(x.cmd) {
       case "/ban": u.ban=true; u.verified=0; break;
-      case "/unban": u.ban=false; break;
+      case "/unban": if(u.ban) u.rejectBefore=this.now(); u.ban=false; break;
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
         if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);

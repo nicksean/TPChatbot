@@ -31,6 +31,7 @@ async function main() {
         method==="getChatMember"?{user:{id:body.user_id},status:"administrator",can_manage_topics:true}:
         method==="getWebhookInfo"?{url:currentURL}:
         method==="sendMessage"&&body.chat_id===33?{message_id:92,chat:{id:33,type:"private"}}:
+        method==="sendMessage"&&body.chat_id>0?{message_id:77,chat:{id:body.chat_id,type:"private"}}:
         method==="forwardMessages"?[{message_id:81},{message_id:82}]:
         method==="createForumTopic"?{message_thread_id:32}:
         {message_id:77,message_thread_id:32,chat:{id:-100123}};
@@ -84,7 +85,10 @@ async function main() {
     const accepted=await send({update_id:6,message:{message_id:6,from:a,chat,text:"accepted"}});
     assert.equal(await accepted.text(),"OK");
     const limited=await send({update_id:7,message:{message_id:7,from:a,chat,text:"denied"}});
-    const notice=await limited.json();
+    assert.equal(await limited.text(),"OK");
+    const denial=()=>calls.find(([method,b])=>method==="sendMessage" && b.chat_id===9 && b.reply_parameters?.message_id===7);
+    for(let i=0;i<100&&!denial();i++) await wait(50);
+    const notice=denial()[1];
     assert.equal(notice.chat_id,9);assert.equal(notice.reply_parameters.message_id,7);
     assert.match(notice.text,/限流.*未转发/);
     assert.equal(limited.headers.get("X-Bucket-Wait"),null);
@@ -208,12 +212,16 @@ async function main() {
     await burst(50);
     await waitFor(()=>calls.length>beforeBurst);
     for(let mid=51;mid<=60;mid++) assert.equal((await burst(mid)).status,200);
-    assert.equal(calls.length,beforeBurst+1);
+    await waitFor(()=>calls.slice(beforeBurst).some(([,b])=>b.text?.includes("暂停接收")));
+    const alerts=calls.slice(beforeBurst).filter(([,b])=>b.reply_parameters);
+    assert.ok(alerts.length>=1 && alerts.length<=5);
+    assert.ok(alerts.every(([m,b])=>m==="sendMessage" && b.chat_id===41 && b.text.includes("限流")));
+    const beforeCron=calls.length;
     assert.equal((await mf.dispatchFetch(origin+"/maintenance",{method:"POST"})).status,404);
     const worker=await mf.getWorker();
     await worker.scheduled({cron:"17 19 * * *",scheduledTime:Date.now()});
-    assert.equal(calls.length,beforeBurst+1);
-    console.log("PASS workerd: scoped help, live diagnostics, silent burst handling, isolated Cron cleanup");
+    assert.equal(calls.length,beforeCron);
+    console.log("PASS workerd: scoped help, live diagnostics, bounded burst alerts, isolated Cron cleanup");
   } finally { await mf.dispose(); }
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

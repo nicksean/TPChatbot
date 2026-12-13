@@ -679,7 +679,7 @@ test("Worker suppresses only a confirmed user's exhausted bucket and preserves a
   h.advance(600001);
   await h.send(h.pm(11,102));
   assert.equal(h.stubCalls,8);
-  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,3);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,8);
 });
 test("warm and cold Worker instances both obey the shared DO bucket",async()=>{
   const h=rig();
@@ -690,7 +690,7 @@ test("warm and cold Worker instances both obey the shared DO bucket",async()=>{
   },body:JSON.stringify(h.pm(11,55))});
   const result=await webhook(request,{...h.env});
   assert.equal(result.status,200);assert.equal(result.headers.get("X-Bucket-Wait"),null);
-  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,1);
+  assert.equal(h.db.run("SELECT COUNT(*) n FROM seen").n,6);
 });
 test("shared buckets migrate from rates and roll back with config and job claims",()=>{
   const h=rig();
@@ -742,7 +742,9 @@ test("banned traffic and buffered pending messages avoid unnecessary alarms",asy
   let writes=0;
   const storage=h.ctx.storage,set=storage.setAlarm;
   storage.setAlarm=async at=>{writes++;return set(at);};
-  await h.send(h.pm(11,1));assert.equal(writes,0);
+  await h.send(h.pm(11,1));h.advance(1100);await h.pump();
+  assert.equal(await storage.getAlarm(),null);
+  writes=0;await h.send(h.pm(11,2));assert.equal(writes,0);
   h.seed(12,82);await h.send(h.pm(12,1,"album"));
   assert.equal(writes,1);assert.equal(await storage.getAlarm(),h.now()+3000);
   h.restart();h.advance(3100);await storage.deleteAlarm();await h.bot.drain();
@@ -2083,6 +2085,7 @@ test("committed mutes skip SQL across Workers, survive restart and expire withou
   const pm=i=>h.bot.accept({type:"private",uid:33,mid:i,update:i,botId:"555"});
   await pm(1);await h.pump();
   for(let i=2;i<=6;i++) await pm(i);
+  await h.pump();
   const ops=h.db.operations;
   h.advance(500);
   assert.equal((await pm(7)).headers.get("X-Bucket-Wait"),"599500");
@@ -2092,7 +2095,7 @@ test("committed mutes skip SQL across Workers, survive restart and expire withou
   assert.equal((await h.bot.accept({type:"private",uid:33,mid:10,update:10,botId:"777"})).status,403);
   await h.bot.accept({type:"admin",uid:33,cmd:"/status",mid:11,update:11,botId:"555"});
   await h.pump();
-  assert.equal(h.count("sendMessage"),1);
+  assert.equal(h.calls.filter(c=>c.method==="sendMessage" && c.chat_id===-100123).length,1);
   h.restart();
   h.advance(599499);
   assert.equal((await pm(12)).headers.get("X-Bucket-Wait"),"1");
@@ -2323,7 +2326,7 @@ test("album strikes are per distinct group, cached at edge and persisted for fif
   assert.equal((await cold(attachment(h,11,17))).headers.get("content-type")?.includes("json")||false,false);
   assert.equal(config(h).media,4);
   h.advance(1);await h.send(attachment(h,11,18));assert.equal(config(h).media,5);
-  assert.equal(h.db.user(11).ban,false);assert.equal(h.count("sendMessage"),0);
+  assert.equal(h.db.user(11).ban,false);assert.equal(h.count("sendMessage"),3);
 });
 
 test("three distinct single-media strikes mute once, repeated rejected updates do not stack",async t=>{
@@ -2335,7 +2338,7 @@ test("three distinct single-media strikes mute once, repeated rejected updates d
   await h.send(attachment(h,11,4));assert.ok(h.db.quiet(11));
   const n=h.stubCalls;
   await h.send(attachment(h,11,5));assert.equal(h.stubCalls,n);
-  assert.equal(h.calls.length,1);assert.equal(config(h).received,1);
+  assert.equal(h.count("forwardMessage"),1);assert.equal(config(h).received,1);
 });
 
 test("all private attachment types count once and usage separates inbound albums from staff replies",async t=>{
@@ -2415,7 +2418,9 @@ test("global media cap holds across concurrent requests, protects text and contr
   assert.equal(config(h).media,800);assert.equal(h.count("forwardMessage"),1);
   const calls=h.stubCalls;
   for(let i=20;i<40;i++) await h.request(attachment(h,i,1,"different"+i));
-  assert.equal(h.stubCalls,calls);
+  assert.equal(h.stubCalls,calls+20); // first warning is per user
+  for(let i=20;i<40;i++) await h.request(attachment(h,i,2,"next"+i));
+  assert.equal(h.stubCalls,calls+20);await h.pump();
   h.advance(2500);
   await h.send(h.pm(11,2));await h.send(h.admin(81,"photo",33,"staff"));
   await h.send(h.admin(81,"photo",33,"staff"));
@@ -2426,7 +2431,7 @@ test("global media cap holds across concurrent requests, protects text and contr
   await h.send(h.admin(82,"/ban"));assert.ok(h.db.user(12).ban);
   h.restart();
   const result=await h.bot.accept({uid:15,mid:1,update:500,type:"private",media:true});
-  assert.equal(result.headers.get("X-Media-Block"),"all");
+  assert.equal(result.headers.get("X-Media-Block"),"user");
   h.advance(DAY-h.now()%DAY);
   await h.send(attachment(h,11,3));assert.equal(config(h).media,1);
 });
@@ -2490,7 +2495,7 @@ test("ban before admission uses no ordinary budget, suppresses a whole group and
   const ops=h.db.operations;
   await h.request(h.pm(11,20));assert.equal(h.db.operations,ops);
   const after=config(h);assert.equal(after.received,before.received);assert.equal(after.media,0);
-  assert.equal(after.write,before.write+3);
+  assert.ok(after.write>before.write);assert.equal(after.pending,1);
   h.restart();await h.request(attachment(h,11,22));assert.equal(config(h).received,before.received);
   await h.send(h.admin(81,"/unban"));await h.send(attachment(h,11,23,"new"));
   assert.ok(h.db.user(11).challenge);assert.equal(config(h).media,1);
@@ -2546,12 +2551,13 @@ test("usage separates denied media, possibly clipped albums and Telegram partial
   assert.equal(config(h).media,800);
 });
 
+const alerts=(h,uid=11)=>h.calls.filter(c=>c.chat_id===uid && c.method==="sendMessage");
 test("one-second pacing quotes each rejected private message and never acknowledges a successful delivery",async t=>{
   const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
   await h.send(h.pm(11,1));assert.equal(await h.lastResponse.text(),"OK");
   h.advance(999);const denied=h.pm(11,2);
   await h.send(denied);
-  const response=await h.lastResponse.json();
+  const response=alerts(h)[0];
   assert.equal(response.method,"sendMessage");assert.equal(response.chat_id,11);
   assert.deepEqual(response.reply_parameters,{message_id:2,allow_sending_without_reply:true});
   assert.match(response.text,/【限流】.*未转发.*1 秒/);
@@ -2561,10 +2567,11 @@ test("one-second pacing quotes each rejected private message and never acknowled
   h.restart();await h.send(h.pm(11,2));assert.equal(await h.lastResponse.text(),"OK");
   h.advance(1);await h.send(attachment(h,11,3,"","document"));
   assert.equal(await h.lastResponse.text(),"OK");
-  await h.send(h.pm(11,4));assert.equal((await h.lastResponse.json()).reply_parameters.message_id,4);
+  await h.send(h.pm(11,4));
   h.advance(1000);await h.send(h.pm(11,5));
-  assert.deepEqual(h.calls.map(c=>c.message_id),[1,3,5]);
-  assert.equal(h.count("sendMessage"),0);
+  await h.pump();assert.equal(alerts(h).at(-1).reply_parameters.message_id,4);
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[1,3,5]);
+  assert.equal(h.count("sendMessage"),2);
   assert.equal(config(h).api,5);assert.equal(config(h).received,3);
   assert.equal(config(h).rejectionsSent,2);assert.equal(config(h).reserved,0);
   assert.equal(h.stubCalls,6);
@@ -2574,14 +2581,15 @@ test("automatic silence explains duration once and suppresses subsequent request
   const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
   await h.send(h.pm(11,1));
   for(let mid=2;mid<=6;mid++) {
-    await h.send(h.pm(11,mid));const reply=await h.lastResponse.json();
-    assert.equal(reply.reply_parameters.message_id,mid);
-    if(mid===6) assert.match(reply.text,/限流.*10 分钟/);
-    assert.doesNotMatch(reply.text,/BAN/);
+    await h.send(h.pm(11,mid));
   }
   const n=h.stubCalls;await h.send(h.pm(11,7));
   assert.equal(h.stubCalls,n);assert.equal(await h.lastResponse.text(),"OK");
-  assert.equal(config(h).rejectionsSent,5);assert.equal(config(h).received,1);
+  h.advance(1100);await h.pump();
+  assert.equal(alerts(h).length,2);
+  assert.equal(alerts(h)[0].reply_parameters.message_id,2);
+  assert.match(alerts(h)[1].text,/限流.*10 分钟.*合计 4 条/);
+  assert.equal(config(h).rejectionsSent,2);assert.equal(config(h).received,1);
   h.advance(600000);await h.send(h.pm(11,8));assert.equal(h.count("forwardMessage"),2);
 });
 
@@ -2591,13 +2599,13 @@ test("ban alerts only the affected user, once on transition and with a bounded f
   const notices=h.calls.filter(c=>c.chat_id>0);
   assert.equal(notices.length,1);assert.equal(notices[0].chat_id,11);
   assert.match(notices[0].text,/封禁（BAN）/);
-  await h.send(h.pm(11,42));const reply=await h.lastResponse.json();
+  await h.send(h.pm(11,42));h.advance(1100);await h.pump();const reply=alerts(h).at(-1);
   assert.match(reply.text,/封禁（BAN）.*未转发/);assert.doesNotMatch(reply.text,/限流/);
   assert.equal(reply.chat_id,11);assert.equal(reply.reply_parameters.message_id,42);
   h.restart();await h.send(h.pm(11,43));assert.equal(await h.lastResponse.text(),"OK");
   await h.send(h.pm(12,44));assert.equal(h.calls.at(-1).message_id,44);
   await h.send(h.admin(81,"/unban"));await h.send(h.pm(11,45));
-  assert.ok(h.db.user(11).challenge);assert.equal(config(h).rejectionsSent,2);
+  assert.ok(h.db.user(11).challenge);assert.equal(config(h).rejectionsSent,1);
 });
 
 test("failed ban notice cannot undo moderation, retry or create a stranded task",async()=>{
@@ -2612,14 +2620,14 @@ test("failed ban notice cannot undo moderation, retry or create a stranded task"
 test("one quoted album warning for a denied group, no successful album receipts or duplicated alerts",async t=>{
   const h=rig();t.mock.method(Date,"now",h.now);h.seed(11,81);
   for(let i=1;i<=3;i++) await h.send(attachment(h,11,i,"g"+i));
-  await h.send(attachment(h,11,4,"g4"));const msg=await h.lastResponse.json();
+  await h.send(attachment(h,11,4,"g4"));const msg=alerts(h)[0];
   assert.match(msg.text,/相册限流.*未转发.*3 组/);assert.equal(msg.reply_parameters.message_id,4);
   assert.equal(h.lastResponse.headers.get("X-Media-Block"),null);
   const n=h.stubCalls;
   for(let i=5;i<14;i++) await h.send(attachment(h,11,i,"g4"));
   assert.equal(h.stubCalls,n);
   h.advance(3100);await h.pump();
-  assert.equal(h.count("forwardMessage"),3);assert.equal(h.count("sendMessage"),0);
+  assert.equal(h.count("forwardMessage"),3);assert.equal(h.count("sendMessage"),1);
   assert.equal(config(h).rejectionsSent,1);
   assert.equal(await h.ctx.storage.getAlarm(),null);
 });
@@ -2631,11 +2639,11 @@ test("media and text strikes are independent; media mute, daily limits and coold
   for(let i=5;i<=6;i++) await h.send(attachment(h,11,i));
   assert.equal(h.db.quiet(11),false);
   h.advance(300);await h.send(attachment(h,11,7));
-  assert.match((await h.lastResponse.json()).text,/限流.*15 分钟/);
+  h.advance(1000);await h.pump();assert.match(alerts(h).at(-1).text,/限流.*15 分钟/);
   h.db.tx(m=>{m.media=800;const u=h.db.user(13);u.cooldown=h.now()+60000;h.db.save(u);});
   h.advance(2000);await h.send(attachment(h,12,8));
-  assert.match((await h.lastResponse.json()).text,/媒体限流.*机器人.*08:00/);
-  await h.send(h.pm(13,9));assert.match((await h.lastResponse.json()).text,/验证冷却.*1 分钟/);
+  assert.match(alerts(h,12)[0].text,/媒体限流.*机器人.*08:00/);
+  await h.send(h.pm(13,9));assert.match(alerts(h,13)[0].text,/验证冷却.*1 分钟/);
 });
 
 test("denial feedback is metered, fails closed on rollback and never spends the management reserve",async t=>{
@@ -2644,14 +2652,14 @@ test("denial feedback is metered, fails closed on rollback and never spends the 
   sql.exec=(q,...args)=>{if(q.startsWith("UPDATE config")) throw Error("rollback");return exec(q,...args);};
   assert.equal(await h.request(denied),503);sql.exec=exec;
   assert.equal(config(h).api,1);assert.equal(config(h).rejectionsSent,0);
-  await h.send(denied);assert.equal((await h.lastResponse.json()).reply_parameters.message_id,2);
-  h.db.tx(m=>m.rejectionsSent=200);await h.send(h.pm(11,3));
+  await h.send(denied);assert.equal(alerts(h)[0].reply_parameters.message_id,2);
+  h.db.tx(m=>{m.rejectionsSent=200;m.firstAlerts=50;});await h.send(h.pm(11,3));
   assert.equal(await h.lastResponse.text(),"OK");assert.equal(config(h).api,2);
-  assert.equal(config(h).reserved,0);assert.match(h.bot.usage(),/拒绝及封禁提示 200/);
+  assert.equal(config(h).reserved,0);assert.match(h.bot.usage(),/拒绝提示入队 200/);
   h.advance(DAY);await h.send(h.pm(11,4));await h.send(h.pm(11,5));
   assert.equal(config(h).rejectionsSent,1);
-  h.db.tx(m=>m.api=7200);await h.send(h.pm(11,6));assert.equal(await h.lastResponse.text(),"OK");
-  assert.equal(config(h).api,7200);
+  h.db.tx(m=>m.api=7560);assert.equal(await h.send(h.pm(11,6)),503);
+  assert.equal(config(h).api,7560);
 });
 
 test("uncertain forward, explicit failure and partial batch quote only the source and never infer missing IDs",async t=>{
@@ -2687,9 +2695,9 @@ test("custom low API budget caps feedback; forged or unrelated commands cannot t
   assert.equal(await h.request(h.pm(11,2),{auth:"invalid"}),403);
   await h.send(h.pm(11,3,"","/start@UnrelatedBot"));assert.equal(await h.lastResponse.text(),"OK");
   assert.equal(config(h).api,1);
-  await h.send(h.pm(11,4));assert.equal((await h.lastResponse.json()).reply_parameters.message_id,4);
+  await h.send(h.pm(11,4));assert.equal(alerts(h)[0].reply_parameters.message_id,4);
   await h.send(h.pm(11,5));assert.equal(await h.lastResponse.text(),"OK");
-  assert.match(h.bot.usage(),/拒绝及封禁提示 1 \/ 1/);assert.equal(config(h).api,2);
+  assert.match(h.bot.usage(),/拒绝提示入队 1 \/ 1/);assert.equal(config(h).api,2);
 });
 
 test("100 rapid texts after a ban cost one DO call on a warm edge and an unban invalidates the hint",async t=>{
@@ -2699,12 +2707,11 @@ test("100 rapid texts after a ban cost one DO call on a warm edge and an unban i
   for(let i=1;i<=100;i++) {
     await h.request(h.pm(11,i));
     assert.equal(h.lastResponse.headers.get("X-Ban-Wait"),null);
-    if(i===1) assert.match((await h.lastResponse.json()).text,/封禁（BAN）/);
-    else assert.equal(await h.lastResponse.text(),"OK");
+    assert.equal(await h.lastResponse.text(),"OK");
   }
   assert.equal(h.stubCalls,calls+1);assert.equal(h.count("forwardMessage"),0);
   await h.send(h.pm(12,1));assert.equal(h.count("forwardMessage"),1);
-  h.advance(3000);await h.request(h.pm(11,101));assert.equal(h.stubCalls,calls+3);
+  h.advance(3000);await h.pump();assert.match(alerts(h).at(-1).text,/封禁（BAN）.*未转发/);await h.request(h.pm(11,101));assert.equal(h.stubCalls,calls+3);
   assert.equal(await h.lastResponse.text(),"OK");
   await h.send(h.admin(81,"/unban"));await h.send(h.pm(11,102));
   assert.ok(h.db.user(11).challenge);

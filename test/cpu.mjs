@@ -22,7 +22,8 @@ const cases=[
     h.seed(11,81);
     await deliver(h,message(1));
     for(let i=2;i<=6;i++) await h.bot.accept(message(i));
-    assert.equal(h.calls.length,1);
+    await h.pump();
+    assert.equal(h.count("forwardMessage"),1);
     return async i=>assert.equal((await h.bot.accept(message(i+6))).headers.get("X-Bucket-Wait"),"600000");
   }],
   ["cleanup",200,async (h,n)=>{

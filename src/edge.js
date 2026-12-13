@@ -31,7 +31,7 @@ function edgeState(env) {
   const state={token:env.BOT_TOKEN,secret:env.WEBHOOK_SECRET,expected:encoder.encode(env.WEBHOOK_SECRET),
     adminIds:env.ADMIN_IDS,admins:new Set(env.ADMIN_IDS.split(",")),group:env.SUPERGROUP_ID,
     groupValid:validGroup(env.SUPERGROUP_ID),mode:env.LEGACY_MODE,binding:env.BOT,map:env.TOPIC_MAP,
-    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),recheckUntil:0,until:0};
+    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),cooldowns:new Map(),recheckUntil:0,until:0};
   recent.set(env,state);
   return state;
 }
@@ -162,7 +162,8 @@ export async function webhook(request, env) {
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
     const personal=item.type==="private" || item.type==="answer";
-    if((personal && (cache.bans.get(item.uid)>now || cache.buckets.get("mute:"+item.uid)>now)) ||
+    if((item.type==="private" && cache.cooldowns.get(item.uid)>now) ||
+       (personal && (cache.bans.get(item.uid)>now || cache.buckets.get("mute:"+item.uid)>now)) ||
        (bucket && cache.buckets.get(bucket)>now) || mediaBlock(cache.buckets,item,now)) {
       if(isMedia(item)) {
         const day=Math.floor(now/86400000);
@@ -185,13 +186,17 @@ export async function webhook(request, env) {
       if(protectedCommand(item)) cache.until=0;
       // An unban may address a thread, not an explicit UID. Discard only
       // negative hints. Recheck storage even if an old response arrives late.
-      if(item.type==="admin" && item.cmd==="/unban") {
+      if(item.type==="admin" && ["/unban","/reset","/trust"].includes(item.cmd)) {
         cache.bans.clear();
+        cache.cooldowns.clear();
         cache.recheckUntil=Date.now()+BAN_HINT_MS;
       } else if(personal && now>=cache.recheckUntil &&
                 Number(result.headers.get("X-Ban-Wait"))===BAN_HINT_MS && now+BAN_HINT_MS>Date.now()) {
         cacheBlock(cache.bans,item.uid,now+BAN_HINT_MS);
       }
+      const cooldown=Number(result.headers.get("X-Cooldown-Wait"));
+      if(item.type==="private" && now>=cache.recheckUntil && cooldown>0)
+        cacheBlock(cache.cooldowns,item.uid,now+Math.min(cooldown,BAN_HINT_MS));
       if(isMedia(item)) {
         const scope=result.headers.get("X-Media-Block"),ms=Number(result.headers.get("X-Media-Wait"));
         const daily=scope==="all" || scope==="user";

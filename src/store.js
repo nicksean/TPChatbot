@@ -1,4 +1,4 @@
-import {rejection} from "./feedback.js";
+import {apiCeiling,rejection} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
 import {protectedCommand} from "./service.js";
@@ -16,13 +16,13 @@ export function intakeLimit(m,size,limits=LIMITS) {
   if(m.write>=LIMITS.writes*LIMITS.ingress) return "SQL 写入";
   if(m.read>=LIMITS.reads*LIMITS.ingress) return "SQL 读取";
   if(m.received>=limits.updates) return "业务更新";
-  if(m.api>=limits.api) return "Telegram API";
+  if(m.api+(m.pending||0)>=apiCeiling(limits)) return "Telegram API";
   if(size>LIMITS.bytes) return "存储";
   if((m.pending||0)>=LIMITS.queue) return "队列";
   return "";
 }
 export class BudgetError extends Error {
-  constructor(daily=false) { super("budget"); this.daily=daily; }
+  constructor(daily=false,delay=5000) { super("budget"); this.daily=daily; this.delay=delay; }
 }
 export class QueueFull extends Error {}
 export class InvalidUser extends Error {}
@@ -39,6 +39,7 @@ export class Store {
     this.operations=0;
     this.loaded=new WeakMap();
     this.bans=new Map();
+    this.cooldowns=new Map();
     this.rejects=0;
     this.scope=env.BOT_TOKEN.split(":")[0]+":"+env.SUPERGROUP_ID+":"+env.LEGACY_MODE;
     for (const ddl of [
@@ -101,7 +102,7 @@ export class Store {
       if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
-        rejectionsSent:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
+        rejectionsSent:0,firstAlerts:0,unreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
       delete m.controls;
@@ -110,7 +111,7 @@ export class Store {
       m.read+=extra;
       const ratio=ingress ? LIMITS.ingress : 1;
       if(m.write>=LIMITS.writes*ratio || m.read>=LIMITS.reads*ratio ||
-        (ingress && (m.received>=this.limits.updates || m.api>=this.limits.api))) throw new BudgetError(true);
+        (ingress && (m.received>=this.limits.updates || m.api>=apiCeiling(this.limits)))) throw new BudgetError(true);
       if(ingress && this.sql.databaseSize>LIMITS.bytes) throw new BudgetError();
       const before=m.read, beforeWrite=m.write;
       this.meter=m;
@@ -178,23 +179,43 @@ export class Store {
     const id="flood:"+x.uid,now=this.now();
     const media=isMedia(x),m=this.meter;
     const block=(scope,ms,why)=>onBlock?.(scope,ms??((m.day+1)*DAY-now),why);
-    if(media && m.media>=MEDIA.daily) { block("all"); return "daily"; }
+    if(media && m.media>=MEDIA.daily) {
+      // The shared cap is global. Notification suppression is per sender.
+      m.mediaStop=(m.day+1)*DAY;
+      block("user",undefined,"global");return "daily";
+    }
     const row=this.run("SELECT value,stamp FROM rates WHERE id=?",id);
     const v=row?JSON.parse(row.value):{hits:[],left:45};
     if(v.until>now) { onWait?.(v.until-now,true); return null; }
+    if(x.sent && x.sent*1000<(v.until||0)) return "expired";
+    if(media && v.media?.day<m.day && v.media.count>=MEDIA.personal)
+      v.mediaStop=(v.media.day+1)*DAY;
+    if(media && x.sent && x.sent*1000<Math.max(m.mediaStop||0,v.mediaStop||0)) return "expired";
     // A rejected album should cost one strike, not ten.
     if(!media && v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update)) return null;
     if(v.hits.length) v.hits=v.hits.filter(hit=>now-hit[2]<10000);
     const verified=u && (u.verified==="trusted" || u.verified>now) && !u.closed && !u.blockedUntil && !(u.cooldown>now);
     const album=x.group && (verified || v.media?.groups?.some(g=>g[0]===x.group && now-g[1]<60000));
     v.left=row?Math.min(45,v.left+Math.max(0,now-row.stamp)*45/60000):45;
-    const eligible=v.left>=1 && (v.at===undefined || now-v.at>=1000 || album);
+    // Telegram timestamps are only a hint for scheduling. Never mint tokens,
+    // bypass daily caps or authorize traffic from a client-supplied timestamp.
+    const next=(v.at??(now-1000))+1000;
+    const timely=x.sent && x.sent*1000<=now+1000 && x.sent*1000>=now-60000;
+    const paced=!album && !x.group && timely && v.sent>0 && x.sent>v.sent && x.mid>v.mid && next>now;
+    if(paced && (next-now>15000 || v.left<1)) return "tokens";
+    const eligible=v.left>=1 && (next<=now || album || paced);
     const accepted=media ? admitMedia(v,m,x,now,eligible,block,verified) : eligible;
     // No write for a duplicate rejection or an exhausted personal budget.
     if(accepted===null) return null;
+    if(accepted==="tail") return "groups";
     if(accepted) {
       v.left--;
-      if(!album) v.at=now;
+      if(!album) {
+        v.at=Math.max(next,now);
+        v.sent=timely?x.sent:0;
+        v.mid=x.mid;
+        if(paced) x.readyAt=v.at;
+      }
     } else if(v.until>now) {
       v.hits=[];
       onWait?.(v.until-now,true);
@@ -227,9 +248,20 @@ export class Store {
     let wait=0, muted=false, scope, reason;
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
-    const deny=kind=>{
-      const reply=rejection(this,x,kind,wait,scope,reason);
-      return reply ? {denied:kind,reply} : kind==="banned" ? "banned" : "limited";
+    const remember=()=>this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
+      x.update,sig,this.now());
+    const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
+    const deny=(kind,detail)=>{
+      if(x.type!=="private") return kind==="banned"?"banned":"limited";
+      // Final rejection and the notification are atomic. A 503 rolls back
+      // both. A new message ID remains eligible after the restriction ends.
+      remember();
+      if(groupKey) {
+        this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
+        if(!scope && !muted) blocked("group",MEDIA.period);
+      }
+      const queued=rejection(this,x,kind,wait,scope,reason,detail);
+      return {denied:kind,queued,wait};
     };
     return this.tx(m=>{
       if(x.recipient && x.recipient!==m.botName) return "limited";
@@ -243,7 +275,13 @@ export class Store {
       if(x.type==="private" || x.type==="answer") {
         try { user=this.user(x.uid); }
         catch(e) { if(!(e instanceof InvalidUser)) throw e; user=null; }
+        if(groupKey && this.run("SELECT 1 FROM rates WHERE id=?",groupKey)) {
+          blocked("group",MEDIA.period);return "limited";
+        }
         if(user?.ban) return deny("banned");
+        const pastCooldown=user?.cooldown && user.cooldown<=this.now()?user.cooldown:0;
+        if(x.type==="private" && x.sent && x.sent*1000<Math.max(user?.rejectBefore||0,pastCooldown))
+          return "limited";
         if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
           wait=user.cooldown-this.now();
           return deny("cooldown");
@@ -251,25 +289,29 @@ export class Store {
       }
       if((m.pending||0)>=LIMITS.queue+(maintenance?8:0)) throw new BudgetError();
       if(m.api>=this.limits.api) throw new BudgetError(true);
+      if(!maintenance && m.api+(m.pending||0)>=apiCeiling(this.limits)) throw new BudgetError();
       const limited=maintenance && intakeLimit(m,this.sql.databaseSize,this.limits);
       if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
       if(maintenance) {
         if(!this.take("maintenance:"+x.uid,12,60000)) return "limited";
       } else if(x.type==="private") {
-        // The five-slot verification buffer has no space. Do not spend
-        // media or normal update quota on the discarded remainder.
-        if(x.group && !(m.media>=MEDIA.daily) && user?.challenge?.until>this.now() && user.pending.length>=5 &&
-           !user.closed && !user.blockedUntil && user.verified!=="trusted" && !(user.verified>this.now())) {
-          onBlock?.("group",MEDIA.period);
-          if(this.quiet(x.uid,onWait) || !this.take("global",120,60000) || !this.take("albumFull:"+x.uid,1,60000)) return "limited";
-          const kept=user.pending.filter(item=>item.group===x.group).length;
-          if(kept) m.mediaClipped=(m.mediaClipped||0)+1;
-          this.push({type:"notice",chat:x.uid,mid:x.mid,text:"验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。"});
-          return "overflow";
+        const now=this.now();
+        if(user?.closed) return deny("closed","当前对话已关闭。本条未转发。");
+        if(user?.blockedUntil>now) return deny("blocked","正在核对话题，本条未转发，请稍后重发。");
+        if(user && !x.start) {
+          const verified=user.verified==="trusted" || user.verified>now;
+          if((verified || user.challenge?.until>now) && user.pending.length>=(verified?10:5)) {
+            if(x.group && !verified) {
+              const kept=user.pending.filter(item=>item.group===x.group).length;
+              if(kept) m.mediaClipped=(m.mediaClipped||0)+1;
+              return deny("full","验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。");
+            }
+            return deny("full","待发消息已满，本条未转发，请稍后重发。");
+          }
         }
         const allowed=this.allowPrivate(x,waiting,blocked,user);
         // A retry or an existing penalty must not generate another alert.
-        if(allowed===null && scope!=="user") return "limited";
+        if(allowed==="expired" || (allowed===null && scope!=="user")) return "limited";
         if(allowed!==true) {
           reason??=allowed;
           return deny(muted?"muted":"limited");
@@ -278,13 +320,20 @@ export class Store {
           !this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
       // Normal traffic cannot spend the reserve. Charge an eligible command
       // only once, after deduplication, in the same commit as its queue row.
-      if(limited || !this.take("global",120,60000)) {
-        if(!maintenance) throw new BudgetError();
+      let refill=500;
+      if(limited || !this.take("global",120,60000,ms=>refill=ms)) {
+        if(!maintenance) throw new BudgetError(false,refill);
         if(m.reserved>=LIMITS.reserve) throw new BudgetError(true);
         m.reserved++;
       } else m.received++;
-      this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
-        x.update,sig,this.now());
+      remember();
+      if(x.readyAt) {
+        // Do not release ahead of an earlier private message. Check the
+        // conversation generation again before processing delayed items.
+        x.pacedEpoch=user?.epoch||1;
+        this.push(x,Math.max(0,x.readyAt-this.now()));
+        return "delayed";
+      }
       // Buffer only references from the allowlisted group. No user mutation,
       // permission grant or outgoing action until the whole batch is checked.
       if(x.type==="admin" && x.group && !x.cmd && !x.event && !x.boundary &&
@@ -374,7 +423,7 @@ export class Store {
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
     const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
     const sql="INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)";
-    const link=data.type==="flush" || data.type==="staffAlbum";
+    const link=data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt";
     return this.run(link?sql+" RETURNING id":sql,due,now,encode(data))?.id;
   }
   due() {
@@ -388,6 +437,7 @@ export class Store {
     if(failure) {
       // Retain only delivery references, never the callback, question or message body.
       const {type,uid,ids,mid,thread,update,ticket}=failure==="invalid" ? {} : JSON.parse(row.data);
+      if(type==="receipt") this.meter.unreported=(this.meter.unreported||0)+1;
       const code=failureCode(failure,issue),generation=this.meter.service?.generation;
       this.run("UPDATE tasks SET due=NULL,phase=?,data=? WHERE id=?",failure,
         encode({type,uid,ids,mid,thread,update,ticket,code,generation}),row.id);
@@ -458,6 +508,7 @@ export class Store {
   save(u) {
     // Eviction is safe even on rollback. Never cache an authorization.
     this.bans.delete(u.uid);
+    this.cooldowns.delete(u.uid);
     const original=this.loaded.get(u), now=this.now();
     if(original?.retired!==undefined && original.thread) {
       this.run("INSERT INTO retired_topics(thread,uid,generation) VALUES(?,?,?)",original.thread,u.uid,original.retired);

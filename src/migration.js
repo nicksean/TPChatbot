@@ -104,6 +104,7 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
     bot.installStatus=null;
     bot.noticeUntil.clear();
     db.bans.clear();
+    db.cooldowns.clear();
     bot.mutedUntil.clear();
     return ["更换成功，已核对新 Webhook。已保留封禁，旧话题已隔离。请等一秒后私聊新机器人并重新验证。",200];
   } catch {
