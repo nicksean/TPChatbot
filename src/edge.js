@@ -1,5 +1,6 @@
 import {BAN_HINT_MS,MEDIA,isMedia,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import { rejection, validGroup, validAdmins } from "./issues.js";
+import { admit, circuit, unavailable, warn } from "./outage.js";
 import { protectedCommand } from "./service.js";
 import { setup, recoveryPage, destination } from "./setup.js";
 
@@ -31,7 +32,8 @@ function edgeState(env) {
   const state={token:env.BOT_TOKEN,secret:env.WEBHOOK_SECRET,expected:encoder.encode(env.WEBHOOK_SECRET),
     adminIds:env.ADMIN_IDS,admins:new Set(env.ADMIN_IDS.split(",")),group:env.SUPERGROUP_ID,
     groupValid:validGroup(env.SUPERGROUP_ID),mode:env.LEGACY_MODE,binding:env.BOT,map:env.TOPIC_MAP,
-    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),cooldowns:new Map(),recheckUntil:0,until:0};
+    botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),cooldowns:new Map(),recheckUntil:0,
+    intake:circuit(),controls:circuit()};
   recent.set(env,state);
   return state;
 }
@@ -122,7 +124,7 @@ function normalize(u, env, cache) {
   return {type:"admin",uid,mid,sent,thread,cmd,event,group};
 }
 
-export async function webhook(request, env) {
+export async function webhook(request, env, ctx) {
   const url = new URL(request.url);
   if (url.pathname.startsWith("/restore/") || url.pathname.startsWith("/migrate/")) return recoveryPage(request,url,env,configured(env));
   if (url.pathname === "/setup" || (url.pathname === "/" && request.method === "GET")) {
@@ -162,6 +164,8 @@ export async function webhook(request, env) {
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
     const personal=item.type==="private" || item.type==="answer";
+    const maintenance=protectedCommand(item);
+    const lane=maintenance?cache.controls:cache.intake;
     if((item.type==="private" && cache.cooldowns.get(item.uid)>now) ||
        (personal && (cache.bans.get(item.uid)>now || cache.buckets.get("mute:"+item.uid)>now)) ||
        (bucket && cache.buckets.get(bucket)>now) || mediaBlock(cache.buckets,item,now)) {
@@ -170,20 +174,27 @@ export async function webhook(request, env) {
         if(cache.dropDay!==day) { cache.dropDay=day; cache.drops=0; }
         cache.drops++;
       }
-      return ok();
+      return lane.until>now ? unavailable(lane) : ok();
     }
-    if(cache.until>now && !protectedCommand(item)) return reject(503);
-    const stub = env.BOT.get(env.BOT.idFromName("singleton"));
+    const pause=()=>{
+      if(!maintenance) warn(ctx,env,cache,item,u.update_id,telegram);
+      return unavailable(lane);
+    };
+    if(lane.until>now) return pause();
     // Best effort, aggregate only. Never contact storage to report a cache hit.
     // normalize() does not copy any client-supplied telemetry fields.
     if(cache.drops) {
       if(cache.dropDay===Math.floor(now/86400000)) item.edgeDrops=[cache.dropDay,cache.drops];
       cache.drops=0;
     }
-    const result=await stub.fetch("https://internal/accept", {method:"POST",
-      body:JSON.stringify({...item,botId,update:u.update_id})});
+    const result=await admit(env,lane,{...item,botId,update:u.update_id});
+    if(!result) return pause();
     if(result.status===200) {
-      if(protectedCommand(item)) cache.until=0;
+      // These commands can change the authoritative pause or storage state.
+      // Allow a single early recheck, never treat a status query as recovery.
+      if(maintenance && cache.intake.until && !cache.intake.leases.size &&
+         ["/pause","/resume","/cleanup"].includes(item.cmd))
+        cache.intake.until=Date.now();
       // An unban may address a thread, not an explicit UID. Discard only
       // negative hints. Recheck storage even if an old response arrives late.
       if(item.type==="admin" && ["/unban","/reset","/trust"].includes(item.cmd)) {
@@ -213,9 +224,6 @@ export async function webhook(request, env) {
       if(item.type!=="admin" && result.headers.get("content-type")?.includes("application/json"))
         return new Response(result.body,{headers:{"content-type":"application/json"}});
       return ok();
-    } else if(result.status===503) {
-      const seconds=Number(result.headers.get("Retry-After"));
-      if(!protectedCommand(item) && seconds>0) cache.until=Date.now()+Math.min(60,seconds)*1000;
     }
     return result;
   } catch { return reject(503); }
@@ -279,6 +287,9 @@ export async function telegram(env, method, body) {
       return Number.isSafeInteger(seconds) && seconds>0 && seconds<=86400 ?
         {retry:seconds} : {unknown:true};
     }
+    if(method==="editMessageText" && r.status===400 && j.error_code===400 &&
+       typeof j.description==="string" && /^(?:Bad Request: )?message to edit not found$/i.test(j.description))
+      return {rejected:true,editMissing:true};
     const issue=rejection(method,body,r.status,j);
     return {rejected:true,issue,missing:issue==="E201"};
   } catch { return {unknown:true}; }

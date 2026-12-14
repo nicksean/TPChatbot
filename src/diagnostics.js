@@ -109,7 +109,33 @@ export function diagnose(bot,x) {
       const username=me.result.username.toLowerCase();
       if(username!==usage.botName) db.tx(m=>{m.botName=username;});
       const text=await menus(call,x.uid,bot.group,mode==="import");
-      if(!db.service.offline) await call("sendMessage",{chat_id:x.uid,protect_content:true,text});
+      const live=()=>{
+        const current=db.run("SELECT scope,usage FROM config WHERE id=1");
+        const m=JSON.parse(current.usage);
+        return current.scope===cfg.scope && !m.service?.offline && m.menu?.update===x.update &&
+          bot.now()-now<60000;
+      };
+      if(!live()) return;
+      // Keep only an administrator's private message ID, scoped to this bot
+      // generation. Existing rate cleanup removes the reference after a day.
+      const card="help:"+id+":"+(state.generation||0)+":"+x.uid;
+      const row=db.run("SELECT value,stamp FROM rates WHERE id=?",card);
+      const content=text+"\n刷新时间（北京时间） "+new Date(now+28800000).toISOString().slice(0,16).replace("T"," ");
+      if(row && row.stamp>now-DAY && Number.isSafeInteger(row.value) && row.value>0) {
+        const edited=await call("editMessageText",{chat_id:x.uid,message_id:row.value,text:content});
+        // Never fall back to a fresh send on an ambiguous edit or a 429.
+        if(!edited.editMissing || !live()) return;
+        const extra=db.tx(m=>{
+          if(m.api>=db.limits.api || !db.take("out",24,1000)) return "limited";
+          m.api++;
+          return true;
+        });
+        if(extra!==true) return;
+      }
+      const sent=await call("sendMessage",{chat_id:x.uid,protect_content:true,text:content});
+      const mid=sent.result?.message_id;
+      if(sent.ok && sent.result?.chat?.id===x.uid && Number.isSafeInteger(mid) && mid>0 && live())
+        db.tx(()=>db.run("INSERT OR REPLACE INTO rates(id,value,stamp) VALUES(?,?,?)",card,mid,now));
       return;
     }
     let issue=mismatch || await inspectBot(bot,call);

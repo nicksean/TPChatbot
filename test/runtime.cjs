@@ -223,5 +223,25 @@ async function main() {
     assert.equal(calls.length,beforeCron);
     console.log("PASS workerd: scoped help, live diagnostics, bounded burst alerts, isolated Cron cleanup");
   } finally { await mf.dispose(); }
+
+  const capped=new Miniflare(convert({...options,bindings:{...options.bindings,DAILY_UPDATE_LIMIT:"1"}}));
+  try {
+    calls.length=0;
+    const post=id=>capped.dispatchFetch(origin+"/webhook",{method:"POST",
+      headers:{"content-type":"application/json","x-telegram-bot-api-secret-token":secret},
+      body:JSON.stringify({update_id:id,message:{message_id:id,date:Math.floor(Date.now()/1000),
+        from:{id},chat:{id,type:"private"},text:"sample"}})});
+    assert.equal((await post(77)).status,200);
+    for(let i=0;i<10;i++) {
+      const response=await post(78);
+      assert.equal(response.status,503);assert.equal(await response.text(),"");
+      assert.equal(response.headers.get("X-TP-Limit"),null);
+    }
+    const alerts=()=>calls.filter(([m,b])=>m==="sendMessage" && b.text?.includes("已暂停接收"));
+    for(let i=0;i<100 && alerts().length<2;i++) await wait(50);
+    assert.deepEqual(alerts().map(([,b])=>b.chat_id).sort((a,b)=>a-b),[-100123,78]);
+    assert.equal(alerts().find(([,b])=>b.chat_id===78)[1].reply_parameters.message_id,78);
+    console.log("PASS workerd: daily stop, private and General alerts, retryable 503 without duplicate alerts");
+  } finally { await capped.dispose(); }
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

@@ -3,8 +3,9 @@ import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
 import {shutdown} from "./shutdown.js";
 import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
+import {confirmation} from "./outage.js";
 import {telegram} from "./edge.js";
-import {Store, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
+import {Store, ScopeError, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
 import {Logic} from "./logic.js";
 export {webhook} from "./edge.js";
 
@@ -68,9 +69,23 @@ export class Engine extends Logic {
     }
     return job;
   }
-  busy() {
-    const seconds=Math.max(1,Math.ceil((this.busyUntil-this.now())/1000));
-    return new Response(null,{status:503,headers:{"Retry-After":String(seconds)}});
+  busy(duplicate=false) {
+    const now=this.now(), day=Math.floor(now/DAY);
+    const seconds=Math.max(1,Math.ceil((this.busyUntil-now)/1000));
+    const daily=this.dailyUntil===this.busyUntil && this.busyUntil>(day+1)*DAY;
+    // Share the daily notice across cold starts when storage still works.
+    // A broken meter must not swallow the original retryable response.
+    let notify=!duplicate && (daily ? this.warnedDay!==day : !(this.warnedUntil>now));
+    if(notify) {
+      if(daily) {
+        this.warnedDay=day;
+        try { notify=this.db.claimDailyAlert(day); }
+        catch(e) { if(e instanceof ScopeError) throw e; }
+      }
+      this.warnedUntil=now+3600000;
+    }
+    return new Response(null,{status:duplicate?200:503,headers:{"Retry-After":String(seconds),
+      "X-TP-Notify":notify?"1":"0","X-TP-Limit":daily ? "daily" : "temporary"}});
   }
   pauseResponse(x,now,boundary=false) {
     if(x.type==="admin") return response(200);
@@ -107,6 +122,12 @@ export class Engine extends Logic {
       {method:"sendMessage",chat_id:x.uid,...quote(x.mid),text});
   }
   async accept(x) {
+    const ack=confirmation(this.env.BOT_TOKEN.split(":")[0],x);
+    const result=await this.handleUpdate(x);
+    if(result.status===200) result.headers.set("X-TP-Ack",ack);
+    return result;
+  }
+  async handleUpdate(x) {
     try {
       // Repair before consulting any denial cache, including a cold start
       // after a durable commit whose alarm write was interrupted.
@@ -154,7 +175,13 @@ export class Engine extends Logic {
         }
       }
       const maintenance=protectedCommand(x);
-      if(this.busyUntil>now && !maintenance) return this.busy();
+      if(this.busyUntil>now && !maintenance) {
+        // A response can be lost just before the last quota slot is used.
+        // Acknowledge only durable duplicates, without reopening intake.
+        const known=this.db.unseenSignature(x)===null;
+        if(known && !this.running) await this.schedule("repair");
+        return this.busy(known);
+      }
       // An empty queue has no alarm. Let incoming traffic drive a bounded
       // sweep before admission rejects it, even if the last sweep was normal.
       if(!maintenance && !(this.pressureCheck>now) && this.db.sql.databaseSize>=LIMITS.pressure) {
@@ -224,9 +251,11 @@ export class Engine extends Logic {
       }
       return accepted();
     } catch(e) {
+      if(e instanceof ScopeError) return new Response(null,{status:503,headers:{"X-TP-Limit":"binding","Retry-After":"60"}});
       if(!(e instanceof BudgetError)) return response(503);
       if(protectedCommand(x)) return response(503);
       this.busyUntil=e.daily ? this.tomorrow() : this.now()+e.delay;
+      this.dailyUntil=e.daily ? this.busyUntil : 0;
       return this.busy();
     }
   }
@@ -591,7 +620,7 @@ export class Engine extends Logic {
       "管理指令共用预留 "+(today?m.reserved||0:0)+" / "+LIMITS.reserve,
       "最近用户清理 · 扫描 "+(m.gcStats?.scanned||0)+"，移除 "+(m.gcStats?.removed||0),
       "停服和恢复提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,
-      "Telegram API 预算已用 "+(today?m.api:0)+" / "+db.limits.api,
+      "Telegram API 预算已用 "+(today?m.api:0)+" / "+db.limits.api+"（不含 Worker 独立故障提醒）",
       "SQL 估算读取 "+(today?m.read+db.outsideReads:0)+" / "+LIMITS.reads+" 行",
       "SQL 估算写入 "+(today?m.write:0)+" / "+LIMITS.writes+" 行",
       "暂停接收阈值 · 读 "+Math.floor(LIMITS.reads*LIMITS.ingress)+" 行，写 "+Math.floor(LIMITS.writes*LIMITS.ingress)+" 行",

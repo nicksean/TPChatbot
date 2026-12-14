@@ -24,6 +24,7 @@ export function intakeLimit(m,size,limits=LIMITS) {
 export class BudgetError extends Error {
   constructor(daily=false,delay=5000) { super("budget"); this.daily=daily; this.delay=delay; }
 }
+export class ScopeError extends Error {}
 export class QueueFull extends Error {}
 export class InvalidUser extends Error {}
 const encode = JSON.stringify;
@@ -68,7 +69,7 @@ export class Store {
           this.reportedScope=true;
           console.warn("binding_error",scopeIssue(cfg.scope,this.scope));
         }
-        throw new Error("scope mismatch");
+        throw new ScopeError("scope mismatch");
       }
       const usage=JSON.parse(cfg.usage);
       this.checkAlarm=!!usage.pending;
@@ -99,7 +100,7 @@ export class Store {
     let idle,folded=0;
     const committed=this.ctx.storage.transactionSync(()=>{
       const cfg=this.run("SELECT * FROM config WHERE id=1");
-      if(cfg.scope!==expectedScope) throw new Error("scope mismatch");
+      if(cfg.scope!==expectedScope) throw new ScopeError("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
         rejectionsSent:0,firstAlerts:0,unreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
@@ -232,18 +233,37 @@ export class Store {
     return accepted || (v.left<1 ? "tokens" : "pace");
   }
 
-  admit(x,inline,onWait,onBlock) {
+  // At most one small commit per UTC day, only on a confirmed daily stop.
+  // Do not finalize a provisional installation or consume an admin update.
+  claimDailyAlert(day) {
+    return this.tx(m=>{
+      if(m.day!==day || m.alertDay===day) return SKIP;
+      if(m.write>LIMITS.writes-2 || m.read>LIMITS.reads-1) throw new BudgetError(true);
+      m.alertDay=day;
+      return true;
+    },false,this.scope,true)===true;
+  }
+
+  get seenPrefix() { return this.service.generation ? this.service.generation+"|" : ""; }
+
+  unseenSignature(x,prefix=this.seenPrefix) {
     // Telegram may reuse update IDs and private message IDs on another bot.
-    const prefix=this.service.generation ? this.service.generation+"|" : "";
     const sig=prefix+(x.cb ? "cb:"+x.cb : (x.type==="admin"?"a":"u:"+x.uid)+":"+x.mid);
     const seen=prefix ?
       this.run("SELECT 1 FROM seen WHERE (update_id=? AND substr(sig,1,?)=?) OR sig=?",
         x.update,prefix.length,prefix,sig) :
       this.run("SELECT 1 FROM seen WHERE update_id=? OR sig=?",x.update,sig);
     if(seen) {
-      if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new Error("scope mismatch");
-      return "duplicate";
+      if(this.run("SELECT scope FROM config WHERE id=1").scope!==this.scope) throw new ScopeError("scope mismatch");
+      return null;
     }
+    return sig;
+  }
+
+  admit(x,inline,onWait,onBlock) {
+    const prefix=this.seenPrefix;
+    const sig=this.unseenSignature(x,prefix);
+    if(!sig) return "duplicate";
     const maintenance=protectedCommand(x);
     let wait=0, muted=false, scope, reason;
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
