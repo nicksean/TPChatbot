@@ -1,6 +1,6 @@
 import {BAN_HINT_MS,MEDIA,isMedia,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import { rejection, validGroup, validAdmins } from "./issues.js";
-import { admit, circuit, unavailable, warn } from "./outage.js";
+import { admit, circuit, plan, unavailable, warn } from "./outage.js";
 import { protectedCommand } from "./service.js";
 import { setup, recoveryPage, destination } from "./setup.js";
 
@@ -27,13 +27,14 @@ function edgeState(env) {
   const c=recent.get(env);
   if(c && c.token===env.BOT_TOKEN && c.secret===env.WEBHOOK_SECRET &&
      c.adminIds===env.ADMIN_IDS && c.group===env.SUPERGROUP_ID && c.mode===env.LEGACY_MODE &&
+     c.apiLimit===env.DAILY_API_LIMIT && c.updateLimit===env.DAILY_UPDATE_LIMIT &&
      c.binding===env.BOT && c.map===env.TOPIC_MAP && env.FREE_PLAN_CONFIRMED==="yes") return c;
   if(!configured(env,true)) return;
   const state={token:env.BOT_TOKEN,secret:env.WEBHOOK_SECRET,expected:encoder.encode(env.WEBHOOK_SECRET),
     adminIds:env.ADMIN_IDS,admins:new Set(env.ADMIN_IDS.split(",")),group:env.SUPERGROUP_ID,
     groupValid:validGroup(env.SUPERGROUP_ID),mode:env.LEGACY_MODE,binding:env.BOT,map:env.TOPIC_MAP,
     botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),cooldowns:new Map(),recheckUntil:0,
-    intake:circuit(),controls:circuit()};
+    apiLimit:env.DAILY_API_LIMIT,updateLimit:env.DAILY_UPDATE_LIMIT,intake:circuit(),controls:circuit()};
   recent.set(env,state);
   return state;
 }
@@ -174,21 +175,21 @@ export async function webhook(request, env, ctx) {
         if(cache.dropDay!==day) { cache.dropDay=day; cache.drops=0; }
         cache.drops++;
       }
-      return lane.until>now ? unavailable(lane) : ok();
+      return ok();
     }
-    const pause=()=>{
-      if(!maintenance) warn(ctx,env,cache,item,u.update_id,telegram);
-      return unavailable(lane);
-    };
-    if(lane.until>now) return pause();
+    const edge=plan(ctx,lane,item,now,maintenance);
+    const submission={...item,botId,update:u.update_id,edge};
     // Best effort, aggregate only. Never contact storage to report a cache hit.
     // normalize() does not copy any client-supplied telemetry fields.
-    if(cache.drops) {
-      if(cache.dropDay===Math.floor(now/86400000)) item.edgeDrops=[cache.dropDay,cache.drops];
+    if(cache.drops && !(lane.until>now)) {
+      if(cache.dropDay===Math.floor(now/86400000)) submission.edgeDrops=[cache.dropDay,cache.drops];
       cache.drops=0;
     }
-    const result=await admit(env,lane,{...item,botId,update:u.update_id});
-    if(!result) return pause();
+    const result=await admit(env,lane,submission);
+    if(!result) {
+      warn(ctx,env,lane,submission,telegram);
+      return unavailable(lane);
+    }
     if(result.status===200) {
       // These commands can change the authoritative pause or storage state.
       // Allow a single early recheck, never treat a status query as recovery.

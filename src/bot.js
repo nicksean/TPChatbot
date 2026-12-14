@@ -3,6 +3,7 @@ import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
 import {shutdown} from "./shutdown.js";
 import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
+import {coordinate,prepay} from "./alerts.js";
 import {confirmation} from "./outage.js";
 import {telegram} from "./edge.js";
 import {Store, ScopeError, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
@@ -69,34 +70,41 @@ export class Engine extends Logic {
     }
     return job;
   }
-  busy(duplicate=false) {
-    const now=this.now(), day=Math.floor(now/DAY);
-    const seconds=Math.max(1,Math.ceil((this.busyUntil-now)/1000));
-    const daily=this.dailyUntil===this.busyUntil && this.busyUntil>(day+1)*DAY;
-    // Share the daily notice across cold starts when storage still works.
-    // A broken meter must not swallow the original retryable response.
-    let notify=!duplicate && (daily ? this.warnedDay!==day : !(this.warnedUntil>now));
-    if(notify) {
-      if(daily) {
-        this.warnedDay=day;
-        try { notify=this.db.claimDailyAlert(day); }
-        catch(e) { if(e instanceof ScopeError) throw e; }
+  busy(x,edge,duplicate=false) {
+    const now=this.now(), ms=Math.max(1,this.busyUntil-now);
+    const kind=this.dailyUntil===this.busyUntil ? "daily" :
+      this.refillUntil===this.busyUntil ? "refill" : "temporary";
+    const headers={"Retry-After":String(Math.ceil(ms/1000)),"X-TP-Limit":kind};
+    if(kind==="refill") headers["X-TP-Wait"]=String(ms);
+    else if(edge.enabled && !duplicate) {
+      const key=confirmation(x.botId,x);
+      const prior=this.busyChecks?.get(key);
+      if(prior?.until>now && prior.stop===this.busyUntil) headers["X-TP-Alert"]=prior.mode;
+      else {
+        const mode=coordinate(this,x,kind,telegram,edge);
+        headers["X-TP-Alert"]=mode;
+        // Short, negative decisions only. No per-replay SQL/notification
+        // when the same rejected update reaches multiple edge isolates.
+        this.busyChecks??=new Map();
+        cacheBlock(this.busyChecks,key,{until:Math.min(now+60000,edge.retry||Infinity),stop:this.busyUntil,
+          mode:mode==="offline"?"silent":"shared"});
       }
-      this.warnedUntil=now+3600000;
     }
-    return new Response(null,{status:duplicate?200:503,headers:{"Retry-After":String(seconds),
-      "X-TP-Notify":notify?"1":"0","X-TP-Limit":daily ? "daily" : "temporary"}});
+    if(edge.retry>now) headers["Retry-After"]=String(Math.max(1,Math.ceil(Math.min(ms,edge.retry-now)/1000)));
+    return new Response(null,{status:duplicate?200:503,headers});
   }
-  pauseResponse(x,now,boundary=false) {
+  pauseResponse(x,now,sig,boundary=false) {
     if(x.type==="admin") return response(200);
     const silent=()=>response(200);
     // Only suppress duplicate notices here, after checking the authoritative
     // service state. A different isolate may have already resumed the bot.
     const key=(boundary?"resume:":"pause:")+x.uid;
-    if(this.busyUntil>now || this.quietUntil>now || this.noticeUntil.get(key)>now) return silent();
+    if(this.noticeUntil.get(key)>now || this.quietUntil>now) return silent();
+    if(this.busyUntil>now && !x.sent) return silent();
     const db=this.db;
     try {
       const result=db.tx(m=>{
+        if(m.api>=apiCeiling(db.limits,"outcome")) throw new BudgetError(true);
         if((m.pauseNotices||0)>=LIMITS.pauseNotices) {
           this.quietUntil=this.tomorrow();
           return "limited";
@@ -104,14 +112,18 @@ export class Engine extends Logic {
         const u=db.user(x.uid);
         if(u?.ban || u?.cooldown>now || db.quiet(x.uid) || (!u && this.env.LEGACY_MODE==="import") ||
            !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
+        // If the same-second update returns after resume, the disposition
+        // is already final. Store identifiers only, inside the notice budget.
+        if(x.type==="private" && x.sent && sig) db.remember(x,sig);
         m.pauseNotices=(m.pauseNotices||0)+1;
         m.api++;
         return "notify";
-      },true);
+      },!x.sent);
       if(this.noticeUntil.size>=512) this.noticeUntil.delete(this.noticeUntil.keys().next().value);
       this.noticeUntil.set(key,now+(result==="notify"?60000:3000));
       if(result!=="notify") return silent();
     } catch(e) {
+      if(e instanceof BudgetError && x.sent) throw e;
       if(e instanceof BudgetError) this.quietUntil=e.daily ? this.tomorrow() : now+5000;
       else if(!(e instanceof InvalidUser)) throw e;
       return silent();
@@ -123,11 +135,13 @@ export class Engine extends Logic {
   }
   async accept(x) {
     const ack=confirmation(this.env.BOT_TOKEN.split(":")[0],x);
-    const result=await this.handleUpdate(x);
+    const edge=x.edge||{};
+    delete x.edge;
+    const result=await this.handleUpdate(x,edge);
     if(result.status===200) result.headers.set("X-TP-Ack",ack);
     return result;
   }
-  async handleUpdate(x) {
+  async handleUpdate(x,edge) {
     try {
       // Repair before consulting any denial cache, including a cold start
       // after a durable commit whose alarm write was interrupted.
@@ -146,6 +160,14 @@ export class Engine extends Logic {
       if(state.offline) return response(200);
       // Reject requests forwarded by an edge still running the previous deployment.
       if((x.botId || state.generation) && x.botId!==this.env.BOT_TOKEN.split(":")[0]) return response(403);
+      if(edge.noticeOnly && !(this.busyUntil>now)) return response(503);
+      if(edge.inspect) {
+        // An edge with a lost confirmation may check committed identity
+        // without admitting any new work or declaring the service healthy.
+        if(this.db.unseenSignature(x)!==null) return response(503);
+        if(!this.running) await this.schedule("repair");
+        return response(200);
+      }
       if(state.cutover && x.sent && x.sent*1000<=state.cutover) return response(200);
       if(x.type==="admin" && (x.cmd || x.event) && x.sent && x.sent*1000<state.restoredAt) return response(200);
       if(x.type==="private" || x.type==="answer") {
@@ -164,13 +186,24 @@ export class Engine extends Logic {
       const blocked=mediaBlock(this.mutedUntil,x,now);
       if(blocked) { this.db.noteReject(x); return blockedMedia(blocked); }
       if(business(x)) {
-        if(paused(state,now)) return this.pauseResponse(x,now);
-        // Telegram can deliver old updates after a manual or timed resume.
-        if(x.sent && x.sent*1000<state.until) {
+        const active=paused(state,now), old=x.sent && x.sent*1000<state.until;
+        const sig=active || old ? this.db.unseenSignature(x) : undefined;
+        if(sig===null) {
+          if(!this.running) await this.schedule("repair");
+          return response(200);
+        }
+        // An interruption must not turn a previously unseen message into a
+        // silent success. Never forward old business across a service epoch.
+        if(x.type==="private" && x.sent && (active || old) &&
+           (x.sent+1)*1000<=(active ? state.pausedAt : state.until) &&
+           x.sent*1000<=state.pausedAt && x.sent*1000>(state.restoredAt||0)) {
+          x={...x,pausedReject:true};
+        } else if(active) return this.pauseResponse(x,now,sig);
+        else if(old) {
           if((x.sent+1)*1000<=state.until) return response(200);
           // Telegram timestamps only identify the second. Never replay an
           // ambiguous update, and recheck the admin before a group notice.
-          if(x.type!=="admin") return this.pauseResponse(x,now,true);
+          if(x.type!=="admin") return this.pauseResponse(x,now,sig,true);
           x={...x,boundary:true};
         }
       }
@@ -178,16 +211,18 @@ export class Engine extends Logic {
       if(this.busyUntil>now && !maintenance) {
         // A response can be lost just before the last quota slot is used.
         // Acknowledge only durable duplicates, without reopening intake.
+        const prior=this.busyChecks?.get(confirmation(x.botId,x));
+        if(prior?.until>now && prior.stop===this.busyUntil) return this.busy(x,edge);
         const known=this.db.unseenSignature(x)===null;
         if(known && !this.running) await this.schedule("repair");
-        return this.busy(known);
+        return this.busy(x,edge,known);
       }
       // An empty queue has no alarm. Let incoming traffic drive a bounded
       // sweep before admission rejects it, even if the last sweep was normal.
       if(!maintenance && !(this.pressureCheck>now) && this.db.sql.databaseSize>=LIMITS.pressure) {
         this.pressureCheck=this.gc=this.db.collect();
       }
-      let wait=0, muted=false, media;
+      let wait=0, muted=false, media, tickets;
       const status=this.db.admit(x,(item,head,user)=>{
         const before=this.db.meter.write;
         try { return this.inlinePrivate(item,head,user); }
@@ -197,11 +232,15 @@ export class Engine extends Logic {
           if(e instanceof InvalidUser && this.db.meter.write===before) return false;
           throw e;
         }
-      },(ms,flood)=>{wait=ms;muted=flood;},(scope,ms)=>{media={scope,ms};});
+      },(ms,flood)=>{wait=ms;muted=flood;},(scope,ms)=>{media={scope,ms};},edge.enabled && edge.reserve ?
+        m=>{tickets=prepay(this.db,m,edge.owner===m.day);} : undefined);
       // Publish denials only after commit and successful alarm coverage.
-      const accepted=()=>{
+      const accepted=(healthy=true)=>{
         if(media) cacheBlock(this.mutedUntil,blockKey(x,media.scope),now+media.ms);
-        return wait ? waiting(wait) : media ? blockedMedia(media) : response(200);
+        const r=wait ? waiting(wait) : media ? blockedMedia(media) : response(200);
+        if(healthy) r.headers.set("X-TP-Ready","1");
+        if(tickets) r.headers.set("X-TP-Tickets",tickets);
+        return r;
       };
       const denied=status.denied||status;
       if(status.denied || denied==="banned" || denied==="limited") {
@@ -222,7 +261,7 @@ export class Engine extends Logic {
         } else if(media && this.scheduling) await this.scheduling;
         // Remember only committed automatic penalties. A miss always falls back to SQLite.
         if(muted && wait>0 && wait<=MEDIA.mute) cacheBlock(this.mutedUntil,x.uid,now+wait);
-        const base=accepted();
+        const base=accepted(false);
         if(denied==="banned" && x.type==="private") banHint(base);
         if(denied==="cooldown") base.headers.set("X-Cooldown-Wait",String(status.wait));
         return base;
@@ -253,10 +292,12 @@ export class Engine extends Logic {
     } catch(e) {
       if(e instanceof ScopeError) return new Response(null,{status:503,headers:{"X-TP-Limit":"binding","Retry-After":"60"}});
       if(!(e instanceof BudgetError)) return response(503);
-      if(protectedCommand(x)) return response(503);
+      if(protectedCommand(x) || e.reason==="notice")
+        return new Response(null,{status:503,headers:{"X-TP-Limit":"local"}});
       this.busyUntil=e.daily ? this.tomorrow() : this.now()+e.delay;
       this.dailyUntil=e.daily ? this.busyUntil : 0;
-      return this.busy();
+      this.refillUntil=e.reason==="refill" ? this.busyUntil : 0;
+      return this.busy(x,edge);
     }
   }
   tomorrow() { return this.now()+DAY-this.now()%DAY+1000; }
@@ -606,6 +647,7 @@ export class Engine extends Logic {
     const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
     const day=Math.floor(this.now()/DAY);
     const today=m.day===day;
+    const alerts=m.alerts?.day===day ? m.alerts : {};
     const date=new Date(day*DAY).toISOString().slice(0,10);
     return [
       "TPChatbot 用量 · "+date+" UTC",
@@ -620,7 +662,10 @@ export class Engine extends Logic {
       "管理指令共用预留 "+(today?m.reserved||0:0)+" / "+LIMITS.reserve,
       "最近用户清理 · 扫描 "+(m.gcStats?.scanned||0)+"，移除 "+(m.gcStats?.removed||0),
       "停服和恢复提示 "+(today?m.pauseNotices||0:0)+" / "+LIMITS.pauseNotices,
-      "Telegram API 预算已用 "+(today?m.api:0)+" / "+db.limits.api+"（不含 Worker 独立故障提醒）",
+      "Telegram API 预算已用 "+(today?m.api:0)+" / "+db.limits.api+"（含预扣）",
+      "故障提醒 · 私聊授权 "+((alerts.users||0)-(alerts.offline||0))+"，离线预扣 "+(alerts.issued||0)+
+        "，管理群尝试 "+(alerts.attempts||0)+"，日告警 "+(({sending:"结果待核对",retry:"等待重试",sent:"已发送",
+          failed:"失败",unknown:"未确认"})[alerts.daily?.state]||"无"),
       "SQL 估算读取 "+(today?m.read+db.outsideReads:0)+" / "+LIMITS.reads+" 行",
       "SQL 估算写入 "+(today?m.write:0)+" / "+LIMITS.writes+" 行",
       "暂停接收阈值 · 读 "+Math.floor(LIMITS.reads*LIMITS.ingress)+" 行，写 "+Math.floor(LIMITS.writes*LIMITS.ingress)+" 行",

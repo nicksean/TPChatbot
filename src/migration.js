@@ -95,6 +95,16 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
       m.setup={key:setup,phase:"done",issued,day:Math.floor(at/DAY)};
       m.service={epoch:m.service.epoch,mid:m.service.mid,until:at,restoredAt:at,
         cutover:at,generation:(m.service.generation||0)+1};
+      // No old-bot alert identity, retry or offline owner crosses cutover.
+      // Keep all charges and daily counters.
+      if(m.alerts) {
+        delete m.alerts.recent;
+        delete m.alerts.daily;
+        delete m.alerts.temporary;
+        delete m.alerts.quiet;
+        delete m.alerts.offlineAdmin;
+      }
+      delete m.alertDay;
       delete m.botName;
       delete m.menu;
       delete m.diagnostic;

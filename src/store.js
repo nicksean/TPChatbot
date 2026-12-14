@@ -22,7 +22,9 @@ export function intakeLimit(m,size,limits=LIMITS) {
   return "";
 }
 export class BudgetError extends Error {
-  constructor(daily=false,delay=5000) { super("budget"); this.daily=daily; this.delay=delay; }
+  constructor(daily=false,delay=5000,reason="temporary") {
+    super("budget"); this.daily=daily; this.delay=delay; this.reason=reason;
+  }
 }
 export class ScopeError extends Error {}
 export class QueueFull extends Error {}
@@ -102,7 +104,7 @@ export class Store {
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==expectedScope) throw new ScopeError("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
-      if(m.day!==day) Object.assign(m,{day,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
+      if(m.day!==day) Object.assign(m,{day,alerts:undefined,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
         rejectionsSent:0,firstAlerts:0,unreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
@@ -176,7 +178,7 @@ export class Store {
   }
   // Only true admits an update. A reason identifies a fresh denial, null
   // suppresses a duplicate or a penalty already in force.
-  allowPrivate(x,onWait,onBlock,u) {
+  allowPrivate(x,onWait,onBlock,u,onPaced) {
     const id="flood:"+x.uid,now=this.now();
     const media=isMedia(x),m=this.meter;
     const block=(scope,ms,why)=>onBlock?.(scope,ms??((m.day+1)*DAY-now),why);
@@ -201,9 +203,14 @@ export class Store {
     // Telegram timestamps are only a hint for scheduling. Never mint tokens,
     // bypass daily caps or authorize traffic from a client-supplied timestamp.
     const next=(v.at??(now-1000))+1000;
-    const timely=x.sent && x.sent*1000<=now+1000 && x.sent*1000>=now-60000;
-    const paced=!album && !x.group && timely && v.sent>0 && x.sent>v.sent && x.mid>v.mid && next>now;
-    if(paced && (next-now>15000 || v.left<1)) return "tokens";
+    const stamped=x.sent && x.sent*1000<=now+1000 && x.sent*1000>=now-DAY;
+    // Distinct source seconds and consistent IDs allow pacing in either
+    // arrival order. Tokens, actual release time and queue bounds still apply.
+    const recent=(v.line||[]).filter(slot=>slot.at>now-1000);
+    const consistent=s=>s.sent && (x.sent>s.sent && x.mid>s.mid || x.sent<s.sent && x.mid<s.mid);
+    const paced=!x.group && stamped && next>now && consistent(v) && recent.every(consistent);
+    const hold=!x.group && stamped && verified && !x.start && x.sent*1000<now-60000 && next<=now;
+    if(paced && (next-now>15000 || v.left<1 || recent.length>=16)) return "backlog";
     const eligible=v.left>=1 && (next<=now || album || paced);
     const accepted=media ? admitMedia(v,m,x,now,eligible,block,verified) : eligible;
     // No write for a duplicate rejection or an exhausted personal budget.
@@ -212,10 +219,31 @@ export class Store {
     if(accepted) {
       v.left--;
       if(!album) {
-        v.at=Math.max(next,now);
-        v.sent=timely?x.sent:0;
+        v.at=hold ? now+400 : Math.max(next,now);
+        v.sent=stamped?x.sent:0;
         v.mid=x.mid;
-        if(paced) x.readyAt=v.at;
+        delete v.line;
+        if(paced || hold) {
+          x.readyAt=v.at;
+          if(onPaced) {
+            // Only move tasks that are still waiting for their first turn.
+            // Slot IDs are local to this user's bounded, persisted rate row.
+            const later=recent.filter(s=>s.id && s.at>now && s.mid>x.mid);
+            if(later.length) {
+              x.readyAt=later[0].at;
+              this.run("UPDATE tasks SET due=due+1000 WHERE phase='ready' AND tries=0 AND due>? AND id IN ("+
+                later.map(()=>"?").join(",")+")",now,...later.map(s=>s.id));
+              for(const s of later) s.at+=1000;
+            }
+            onPaced(task=>{
+              recent.push({sent:x.sent,mid:x.mid,at:x.readyAt,id:task});
+              v.line=recent.sort((a,b)=>a.at-b.at);
+              this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+                id,encode(v),now);
+            });
+            return true;
+          }
+        } else if(v.sent && !x.group) v.line=[{sent:x.sent,mid:x.mid,at:v.at}];
       }
     } else if(v.until>now) {
       v.hits=[];
@@ -231,17 +259,6 @@ export class Store {
     this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
       id,encode(v),now);
     return accepted || (v.left<1 ? "tokens" : "pace");
-  }
-
-  // At most one small commit per UTC day, only on a confirmed daily stop.
-  // Do not finalize a provisional installation or consume an admin update.
-  claimDailyAlert(day) {
-    return this.tx(m=>{
-      if(m.day!==day || m.alertDay===day) return SKIP;
-      if(m.write>LIMITS.writes-2 || m.read>LIMITS.reads-1) throw new BudgetError(true);
-      m.alertDay=day;
-      return true;
-    },false,this.scope,true)===true;
   }
 
   get seenPrefix() { return this.service.generation ? this.service.generation+"|" : ""; }
@@ -260,22 +277,25 @@ export class Store {
     return sig;
   }
 
-  admit(x,inline,onWait,onBlock) {
+  remember(x,sig) {
+    this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
+      x.update,sig,this.now());
+  }
+
+  admit(x,inline,onWait,onBlock,onCommit) {
     const prefix=this.seenPrefix;
     const sig=this.unseenSignature(x,prefix);
     if(!sig) return "duplicate";
     const maintenance=protectedCommand(x);
-    let wait=0, muted=false, scope, reason;
+    let wait=0, muted=false, scope, reason, savePaced;
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
-    const remember=()=>this.run("INSERT INTO seen VALUES(?,?,?) ON CONFLICT(update_id) DO UPDATE SET sig=excluded.sig,stamp=excluded.stamp",
-      x.update,sig,this.now());
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
     const deny=(kind,detail)=>{
       if(x.type!=="private") return kind==="banned"?"banned":"limited";
       // Final rejection and the notification are atomic. A 503 rolls back
       // both. A new message ID remains eligible after the restriction ends.
-      remember();
+      this.remember(x,sig);
       if(groupKey) {
         this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
         if(!scope && !muted) blocked("group",MEDIA.period);
@@ -299,6 +319,13 @@ export class Store {
           blocked("group",MEDIA.period);return "limited";
         }
         if(user?.ban) return deny("banned");
+        if(x.pausedReject) {
+          if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now() || this.quiet(x.uid))
+            return "limited";
+          const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
+          if(!r.queued) throw new BudgetError(false,60000,"notice");
+          return r;
+        }
         const pastCooldown=user?.cooldown && user.cooldown<=this.now()?user.cooldown:0;
         if(x.type==="private" && x.sent && x.sent*1000<Math.max(user?.rejectBefore||0,pastCooldown))
           return "limited";
@@ -329,7 +356,8 @@ export class Store {
             return deny("full","待发消息已满，本条未转发，请稍后重发。");
           }
         }
-        const allowed=this.allowPrivate(x,waiting,blocked,user);
+        const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{savePaced=save;});
+        if(allowed==="backlog") return deny("backlog","【积压】等待转发的消息过多，本条未转发。请稍后只补发缺少的内容。");
         // A retry or an existing penalty must not generate another alert.
         if(allowed==="expired" || (allowed===null && scope!=="user")) return "limited";
         if(allowed!==true) {
@@ -342,16 +370,17 @@ export class Store {
       // only once, after deduplication, in the same commit as its queue row.
       let refill=500;
       if(limited || !this.take("global",120,60000,ms=>refill=ms)) {
-        if(!maintenance) throw new BudgetError(false,refill);
+        if(!maintenance) throw new BudgetError(false,refill,"refill");
         if(m.reserved>=LIMITS.reserve) throw new BudgetError(true);
         m.reserved++;
       } else m.received++;
-      remember();
+      this.remember(x,sig);
+      if(!maintenance) onCommit?.(m);
       if(x.readyAt) {
         // Do not release ahead of an earlier private message. Check the
         // conversation generation again before processing delayed items.
         x.pacedEpoch=user?.epoch||1;
-        this.push(x,Math.max(0,x.readyAt-this.now()));
+        savePaced(this.push(x,Math.max(0,x.readyAt-this.now())));
         return "delayed";
       }
       // Buffer only references from the allowlisted group. No user mutation,
@@ -443,7 +472,7 @@ export class Store {
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
     const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
     const sql="INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)";
-    const link=data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt";
+    const link=data.readyAt || data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt";
     return this.run(link?sql+" RETURNING id":sql,due,now,encode(data))?.id;
   }
   due() {

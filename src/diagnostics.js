@@ -1,5 +1,5 @@
 import {menus} from "./commands.js";
-import {DAY,LIMITS,intakeLimit} from "./store.js";
+import {BudgetError,DAY,LIMITS,intakeLimit} from "./store.js";
 import {describe,scopeIssue,validGroup,failureCode} from "./issues.js";
 
 const admin=m=>m?.user?.is_bot!==true && ["creator","administrator"].includes(m?.status);
@@ -69,13 +69,14 @@ export function diagnose(bot,x) {
   // the shared budget against the existing binding, never authorize traffic.
   const granted=db.tx(m=>{
     const count=mismatch?2:x.help?5:6; // actor, identity, chat, bot role, webhook, private report
-    if(m.service?.offline || m[key]?.next>now || m[key]?.update===x.update ||
-       m.api+count>db.limits.api || m.read>LIMITS.reads-32 || m.write>LIMITS.writes-16) return false;
+    if(m.service?.offline || m[key]?.next>now || m[key]?.update===x.update) return false;
+    if(m.api+count>db.limits.api || m.read>LIMITS.reads-32 || m.write>LIMITS.writes-16)
+      throw new BudgetError(true);
     const limited=intakeLimit(m,db.sql.databaseSize,db.limits);
-    if(limited && m.reserved>=LIMITS.reserve) return false;
-    for(let i=0;i<count;i++) if(!db.take("out",24,1000)) return false;
+    if(limited && m.reserved>=LIMITS.reserve) throw new BudgetError(true);
+    for(let i=0;i<count;i++) if(!db.take("out",24,1000)) throw new BudgetError(false,1000,"refill");
     if(limited || !db.take("global",120,60000)) {
-      if(m.reserved>=LIMITS.reserve) return false;
+      if(m.reserved>=LIMITS.reserve) throw new BudgetError(true);
       m.reserved++;
     } else m.received++;
     m.api+=count;
@@ -84,7 +85,9 @@ export function diagnose(bot,x) {
   },false,cfg.scope);
   if(!granted) return reply();
   bot.ctx.waitUntil(report().catch(()=>console.warn("diagnose_interrupted")));
-  return reply(60000);
+  const accepted=reply(60000);
+  accepted.headers.set("X-TP-Ready","1");
+  return accepted;
 
   async function report() {
     const call=async(method,body)=>{
