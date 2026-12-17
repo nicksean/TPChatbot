@@ -44,15 +44,16 @@ export function admitMedia(v,m,x,now,eligible,onBlock,verified) {
   const blocked=x.group && (group ? group[2]>=MEDIA.items :
     a.groups.length>=MEDIA.groups || (!verified && a.groups.length &&
       now-a.groups.at(-1)[1]<MEDIA.unverifiedGap));
-  if(!eligible || blocked || a.items.length>=MEDIA.minute) {
+  if(blocked || a.items.length>=MEDIA.minute) {
     if(group && !group[3]) {
       group[3]=1;
       m.mediaClipped=(m.mediaClipped||0)+1;
     }
+    const why=!blocked ? "items" : group ? "oversize" : a.groups.length>=MEDIA.groups ? "groups" : "unverified";
     // A single oversize selection may have many trailing group identifiers.
     // Do not punish it repeatedly, or write a rate row per rejected item.
     if(x.group && !group && a.tailUntil>now) {
-      onBlock("group",MEDIA.period,"groups");
+      onBlock("group",MEDIA.period,why);
       return "tail";
     }
     if(x.group) a.tailUntil=now+MEDIA.window;
@@ -61,11 +62,14 @@ export function admitMedia(v,m,x,now,eligible,onBlock,verified) {
       v.until=now+MEDIA.mute;
       a.hits=[];
     } else {
-      const why=!eligible ? (v.left<1?"tokens":"pace") :
-        !blocked ? "items" : group ? "oversize" : a.groups.length>=MEDIA.groups ? "groups" : "unverified";
       onBlock(x.group?"group":"item",MEDIA.period,why);
     }
     return false;
+  }
+  // An exhausted shared bucket is not a second media offence.
+  if(!eligible) {
+    if(!x.group) onBlock("item",MEDIA.period);
+    return "rate";
   }
   let current=group;
   if(group) group[2]++;

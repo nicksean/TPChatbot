@@ -13,13 +13,14 @@ const files=(h,uid,id,group="")=>{
   const p=h.pm(uid,id,group,"");p.message.document={file_id:"private-fixture"};return p;
 };
 const sent=h=>h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id);
+const burst=async(h,uid=11)=>{for(let mid=1;mid<=3;mid++)await h.send(h.pm(uid,mid));};
 const later=async(h,ms=1100)=>{h.advance(ms);await h.pump();};
 
 for(const kind of ["rate","banned","muted","daily","album","closed","cooldown"]) {
   test("a final refusal survives delayed redelivery and a new DO engine: "+kind,async t=>{
     const h=base(t);
-    if(kind==="rate" || kind==="muted") await h.send(h.pm(11,1));
-    if(kind==="muted") for(let i=2;i<=5;i++) await h.send(h.pm(11,i));
+    if(kind==="rate" || kind==="muted") await burst(h);
+    if(kind==="muted") for(let i=4;i<=7;i++) await h.send(h.pm(11,i));
     if(kind==="banned") await h.send(h.admin(81,"/ban"));
     if(kind==="closed") await h.send(h.admin(81,"/close"));
     if(kind==="daily") h.db.tx(m=>m.media=800);
@@ -49,30 +50,31 @@ for(const action of ["/pause","/close","/reset","/ban"]) {
 test("an ambiguous in-flight forward still reports the task after a later mute",async t=>{
   const h=base(t);let ready,finish;
   const start=new Promise(resolve=>ready=resolve);
-  h.override=m=>{if(m==="forwardMessage"){ready();return new Promise(resolve=>finish=resolve);}};
+  h.override=m=>{if(m==="forwardMessage" && h.count(m)===1){ready();return new Promise(resolve=>finish=resolve);}};
   await h.request(h.pm(11,1));await start;
-  for(let i=2;i<=6;i++)await h.request(h.pm(11,i));
+  for(let i=2;i<=8;i++)await h.request(h.pm(11,i));
   finish({unknown:true});await h.pump();
   for(let i=0;i<6;i++)await later(h);
   assert.ok(notes(h).some(c=>/未能确认.*任务/.test(c.text) && c.reply_parameters.message_id===1));
-  assert.equal(h.count("forwardMessage"),1);
+  assert.deepEqual(sent(h),[1,2,3]);assert.ok(h.db.quiet(11));
 });
-for(const type of ["text","media","backlog"])test("one-second cadence with jitter preserves order: "+type,async t=>{
+for(const type of ["text","media","backlog"])test("two-second cadence with jitter preserves order: "+type,async t=>{
   const h=base(t),start=h.now();
-  for(let i=0;i<13;i++){
-    const delay=type==="backlog"?12000-i*995:i%2===0?70:10;
-    h.advance(start+i*1000+delay-h.now());await h.pump();
+  const n=type==="backlog"?10:13;
+  for(let i=0;i<n;i++){
+    const delay=type==="backlog"?18000-i*1995:i%2===0?70:10;
+    h.advance(start+i*2000+delay-h.now());await h.pump();
     const p=type==="media"?files(h,11,i+1):h.pm(11,i+1);
-    p.message.date=start/1000+i;await h.send(p);
+    p.message.date=start/1000+i*2;await h.send(p);
   }
   for(let i=0;i<15;i++)await later(h,1000);
-  assert.equal(h.db.quiet(11),false);assert.deepEqual(sent(h),Array.from({length:13},(_,i)=>i+1));
+  assert.equal(h.db.quiet(11),false);assert.deepEqual(sent(h),Array.from({length:n},(_,i)=>i+1));
   assert.equal(notes(h).length,0);
 });
 test("first rejection per user and admin bans survive noisy neighbours",async t=>{
   const h=base(t);for(let i=1;i<=6;i++)await h.send(h.pm(11,i));
-  await h.send(h.pm(12,1));await h.send(h.pm(12,2));await later(h);
-  assert.ok(notes(h,12).some(c=>c.reply_parameters?.message_id===2));
+  await burst(h,12);await h.send(h.pm(12,4));await later(h);
+  assert.ok(notes(h,12).some(c=>c.reply_parameters?.message_id===4));
   h.db.tx(m=>m.rejectionsSent=200);await h.send(h.admin(82,"/ban"));await later(h);
   assert.ok(notes(h,12).some(c=>c.text.includes("BAN")));
 });
@@ -125,40 +127,40 @@ test("a Telegram 429 pauses the destination across DO restarts but not controls"
 test("a 429 on the exception notification retries only the notification after restart",async t=>{
   const h=base(t);
   h.override=(method,b)=>method==="sendMessage" && b.chat_id===11 && notes(h).length===1?{retry:5}:null;
-  await h.send(h.pm(11,1));await h.send(h.pm(11,2));assert.equal(notes(h).length,1);
+  await burst(h);await h.send(h.pm(11,4));assert.equal(notes(h).length,1);
   const row=h.db.next();assert.equal(JSON.parse(row.data).type,"receipt");
   assert.equal(row.phase,"ready");assert.equal(row.due,h.now()+5000);
   h.restart();await later(h,4999);assert.equal(notes(h).length,1);
-  await later(h,1);assert.equal(notes(h).length,2);assert.deepEqual(sent(h),[1]);
-  assert.equal(notes(h)[1].reply_parameters.message_id,2);
+  await later(h,1);assert.equal(notes(h).length,2);assert.deepEqual(sent(h),[1,2,3]);
+  assert.equal(notes(h)[1].reply_parameters.message_id,4);
   assert.equal(cfg(h).pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
 });
 for(const r of [{unknown:true},{ok:true,result:{chat:{id:12},message_id:60}},{rejected:true}])
   test("notification delivery failure never resends body or produces another receipt "+JSON.stringify(r),async t=>{
     const h=base(t);h.override=m=>m==="sendMessage"?r:null;
-    await h.send(h.pm(11,1));await h.send(h.pm(11,2));h.restart();await later(h,61000);
-    assert.equal(cfg(h).unreported,1);assert.equal(notes(h).length,1);assert.deepEqual(sent(h),[1]);
+    await burst(h);await h.send(h.pm(11,4));h.restart();await later(h,61000);
+    assert.equal(cfg(h).unreported,1);assert.equal(notes(h).length,1);assert.deepEqual(sent(h),[1,2,3]);
     assert.equal(cfg(h).pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
   });
 test("failed rejection commit never sends a receipt before a successful retry",async t=>{
-  const h=base(t);await h.send(h.pm(11,1));const x=h.pm(11,2);
+  const h=base(t);await burst(h);const x=h.pm(11,4);
   const sql=h.ctx.storage.sql,exec=sql.exec;
   sql.exec=(s,...a)=>{if(s.startsWith("UPDATE config"))throw Error("disk");return exec(s,...a);};
   assert.equal(await h.request(x),503);sql.exec=exec;assert.equal(notes(h).length,0);
-  assert.equal(h.raw.prepare("SELECT COUNT(*) n FROM seen").get().n,1);
+  assert.equal(h.raw.prepare("SELECT COUNT(*) n FROM seen").get().n,3);
   assert.equal(await h.send(x),200);assert.equal(notes(h).length,1);
 });
 test("durable denial recovers its notification after alarm failure",async t=>{
-  const h=base(t);await h.send(h.pm(11,1));const x=h.pm(11,2);
+  const h=base(t);await burst(h);const x=h.pm(11,4);
   const s=h.ctx.storage,set=s.setAlarm;s.setAlarm=async()=>{throw Error("alarm blocked");};
   assert.equal(await h.request(x),503);assert.equal(notes(h).length,0);
   s.setAlarm=set;h.restart();assert.equal(await h.request(x),200);await later(h);
-  assert.equal(notes(h).length,1);assert.deepEqual(sent(h),[1]);assert.equal(cfg(h).pending,0);
+  assert.equal(notes(h).length,1);assert.deepEqual(sent(h),[1,2,3]);assert.equal(cfg(h).pending,0);
 });
 test("late private queue cannot overtake a newly applied ban",async t=>{
   const h=base(t);
-  const a=h.pm(11,1),b=h.pm(11,2);a.message.date=h.now()/1000-1;b.message.date=h.now()/1000;
-  await h.send(a);await h.send(b);assert.deepEqual(sent(h),[1]);
+  const a=h.pm(11,1),b=h.pm(11,2);a.message.date=h.now()/1000-92;b.message.date=h.now()/1000-90;
+  await h.send(a);await h.send(b);await later(h,500);assert.deepEqual(sent(h),[1]);
   await h.send(h.admin(81,"/ban"));await later(h,2000);await later(h);
   assert.deepEqual(sent(h),[1]);assert.ok(notes(h).some(c=>c.reply_parameters?.message_id===2 && c.text.includes("取消")));
 });
@@ -183,7 +185,7 @@ test("an independent tail group is reported but does not add an extra penalty",a
 });
 test("first warning pool and emergency role checks remain independent",async t=>{
   const h=base(t);h.db.tx(m=>m.rejectionsSent=200);
-  await h.send(h.pm(11,1));await h.send(h.pm(11,2));
+  await burst(h);await h.send(h.pm(11,4));
   assert.equal(notes(h).length,1);assert.equal(cfg(h).firstAlerts,1);
   h.db.tx(m=>{m.firstAlerts=50;m.api=7900;});h.roles.delete(33);
   await h.send(h.admin(81,"/ban"));assert.equal(h.db.user(11).ban,false);

@@ -1,4 +1,5 @@
 import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody} from "./feedback.js";
+import {MAX_MUTE,nextLimit} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
 import {shutdown} from "./shutdown.js";
@@ -15,7 +16,8 @@ class Delay extends Error {
   constructor(ms) { super("defer without retry"); this.ms=ms; }
 }
 const response = status => new Response(null,{status});
-const waiting = ms => new Response(null,{headers:{"X-Bucket-Wait":String(ms)}});
+const waiting = (ms,muted=false) => new Response(null,{headers:{"X-Bucket-Wait":String(ms),
+  ...(muted?{"X-TP-Muted":"1"}:{})}});
 const blockedMedia = ({scope,ms}) => new Response(null,{headers:{
   "X-Media-Block":scope,"X-Media-Wait":String(ms)
 }});
@@ -180,7 +182,7 @@ export class Engine extends Logic {
           return new Response(null,{headers:{"X-Cooldown-Wait":String(this.db.cooldowns.get(x.uid)-now)}});
         }
         const until=this.mutedUntil.get(x.uid);
-        if(until>now) { this.db.noteReject(x); return waiting(until-now); }
+        if(until>now) { this.db.noteReject(x); return waiting(until-now,true); }
         if(until!==undefined) this.mutedUntil.delete(x.uid);
       }
       const blocked=mediaBlock(this.mutedUntil,x,now);
@@ -237,7 +239,7 @@ export class Engine extends Logic {
       // Publish denials only after commit and successful alarm coverage.
       const accepted=(healthy=true)=>{
         if(media) cacheBlock(this.mutedUntil,blockKey(x,media.scope),now+media.ms);
-        const r=wait ? waiting(wait) : media ? blockedMedia(media) : response(200);
+        const r=wait ? waiting(wait,muted) : media ? blockedMedia(media) : response(200);
         if(healthy) r.headers.set("X-TP-Ready","1");
         if(tickets) r.headers.set("X-TP-Tickets",tickets);
         return r;
@@ -260,7 +262,7 @@ export class Engine extends Logic {
             this.ctx.waitUntil(this.drain(true).catch(()=>console.warn("drain_interrupted")));
         } else if(media && this.scheduling) await this.scheduling;
         // Remember only committed automatic penalties. A miss always falls back to SQLite.
-        if(muted && wait>0 && wait<=MEDIA.mute) cacheBlock(this.mutedUntil,x.uid,now+wait);
+        if(muted && wait>0 && wait<=MAX_MUTE) cacheBlock(this.mutedUntil,x.uid,now+wait);
         const base=accepted(false);
         if(denied==="banned" && x.type==="private") banHint(base);
         if(denied==="cooldown") base.headers.set("X-Cooldown-Wait",String(status.wait));
@@ -445,7 +447,16 @@ export class Engine extends Logic {
         }
       }
       const tier=x.kind==="ban"?"admin":x.kind==="outcome"?"outcome":"ordinary";
-      const r=await this.call("sendMessage",receiptBody(x),row,tier,true);
+      // A queued or retried warning must not invite a resend during a
+      // newer penalty. No additional reads on successful message delivery.
+      let current;
+      const now=this.now();
+      if(x.retryAt && (x.kind==="muted" || row.tries || row.due>row.born || now-row.born>=1000 || this.mutedUntil.get(x.uid)>now)) {
+        const u=db.user(x.uid), v=db.flood(x.uid);
+        current={ban:u?.ban,closed:u?.closed,until:v?.until};
+        if(v) current.retryAt=now+nextLimit(v,now,u?.verified==="trusted").wait;
+      }
+      const r=await this.call("sendMessage",receiptBody(x,now,current),row,tier,true);
       if(r.retry) return retry(r.retry,x.uid);
       if(!r.ok) return fail(r.unknown?"unknown":"failed",r.issue);
       if(!Number.isSafeInteger(r.result?.message_id) || r.result.message_id<=0 || r.result.chat?.id!==x.uid)

@@ -381,12 +381,12 @@ test("shuffled old messages sort within pending slots, deduplicate, and stay beh
 });
 test("old same-second flood is still punished and stale timestamps never create tokens",async t=>{
   const h=scenario(t);h.seed(11,81);
-  for(let i=1;i<=7;i++) {
+  for(let i=1;i<=8;i++) {
     const x=h.fresh(11,i);x.message.date-=120;
     await h.post(x);
   }
   assert.ok(h.db.quiet(11));await settle(h,3);
-  assert.ok(sent(h).length<=1);
+  assert.deepEqual(sent(h),[1,2,3]);
 });
 test("a verified arrival overtaken by pause never receives a false resend request",async t=>{
   const h=scenario(t);h.seed(11,81);
@@ -490,10 +490,14 @@ test("a short bucket refill sends no pause alert and the next valid request proc
 test("a muted probe is not proof of recovery and fresh users only get an alert check",async t=>{
   const h=scenario(t);h.seed(11,81);
   const other={...h.env};
-  for(let i=1;i<=6;i++) {await h.post(h.fresh(11,i),other);await h.pump();}
+  for(let round=0;round<2;round++) {
+    if(round) h.advance(60000);
+    for(let i=1;i<=8;i++) {await h.post(h.fresh(11,round*8+i),other);await h.pump();}
+  }
+  assert.ok(h.db.quiet(11));
   h.advance(3100);h.db.tx(m=>m.received=2000);
   await h.post(h.fresh(12,1));h.advance(61000);
-  assert.equal((await h.post(h.fresh(11,8))).status,200);
+  assert.equal((await h.post(h.fresh(11,17))).status,200);
   const before=h.stubCalls;
   assert.equal((await h.post(h.fresh(12,2))).status,503);
   assert.equal(h.stubCalls,before);

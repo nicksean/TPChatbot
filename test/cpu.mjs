@@ -5,7 +5,7 @@ import { DAY } from "../src/store.js";
 
 const message=i=>({type:"private",uid:11,mid:i,update:i,botId:"555"});
 async function deliver(h,x) {
-  h.advance(2500);
+  h.advance(20000);
   assert.equal((await h.bot.accept(x)).status,200);
   await Promise.all(h.ctx.pending.splice(0));
 }
@@ -21,10 +21,10 @@ const cases=[
   ["muted",60000,async h=>{
     h.seed(11,81);
     await deliver(h,message(1));
-    for(let i=2;i<=6;i++) await h.bot.accept(message(i));
+    for(let i=2;i<=8;i++) await h.bot.accept(message(i));
     await h.pump();
-    assert.equal(h.count("forwardMessage"),1);
-    return async i=>assert.equal((await h.bot.accept(message(i+6))).headers.get("X-Bucket-Wait"),"600000");
+    assert.equal(h.count("forwardMessage"),3);
+    return async i=>assert.equal((await h.bot.accept(message(i+8))).headers.get("X-Bucket-Wait"),"60000");
   }],
   ["cleanup",200,async (h,n)=>{
     h.db.tx(()=>{

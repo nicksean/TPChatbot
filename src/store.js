@@ -1,3 +1,4 @@
+import {chargeRate,ratePlan,strike} from "./rate.js";
 import {apiCeiling,rejection} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
@@ -164,9 +165,16 @@ export class Store {
 
   // One indexed rate row replaces the old private token bucket. The five
   // distinct rejected messages are bounded even under sustained flooding.
-  quiet(uid,onWait) {
+  flood(uid) {
     const row=this.run("SELECT value FROM rates WHERE id=?","flood:"+uid);
-    const remaining=(row && JSON.parse(row.value).until || 0)-this.now();
+    return row && JSON.parse(row.value);
+  }
+  saveFlood(uid,v,now) {
+    this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+      "flood:"+uid,encode(v),now);
+  }
+  quiet(uid,onWait) {
+    const remaining=(this.flood(uid)?.until||0)-this.now();
     if(remaining>0) onWait?.(remaining,true);
     return remaining>0;
   }
@@ -178,8 +186,8 @@ export class Store {
   }
   // Only true admits an update. A reason identifies a fresh denial, null
   // suppresses a duplicate or a penalty already in force.
-  allowPrivate(x,onWait,onBlock,u,onPaced) {
-    const id="flood:"+x.uid,now=this.now();
+  allowPrivate(x,onWait,onBlock,u,onPaced,onLimit) {
+    const now=this.now();
     const media=isMedia(x),m=this.meter;
     const block=(scope,ms,why)=>onBlock?.(scope,ms??((m.day+1)*DAY-now),why);
     if(media && m.media>=MEDIA.daily) {
@@ -187,78 +195,56 @@ export class Store {
       m.mediaStop=(m.day+1)*DAY;
       block("user",undefined,"global");return "daily";
     }
-    const row=this.run("SELECT value,stamp FROM rates WHERE id=?",id);
-    const v=row?JSON.parse(row.value):{hits:[],left:45};
+    const v=this.flood(x.uid)??{hits:[]};
     if(v.until>now) { onWait?.(v.until-now,true); return null; }
-    if(x.sent && x.sent*1000<(v.until||0)) return "expired";
+    // A Telegram timestamp identifies only a second. Do not replay an item
+    // of uncertain origin across a mute, or silently lose a fresh one.
+    if(x.sent && x.sent*1000<v.until) return (x.sent+1)*1000>v.until?"boundary":"expired";
     if(media && v.media?.day<m.day && v.media.count>=MEDIA.personal)
       v.mediaStop=(v.media.day+1)*DAY;
     if(media && x.sent && x.sent*1000<Math.max(m.mediaStop||0,v.mediaStop||0)) return "expired";
-    // A rejected album should cost one strike, not ten.
-    if(!media && v.hits.some(hit=>hit[0]===x.mid || hit[1]===x.update)) return null;
-    if(v.hits.length) v.hits=v.hits.filter(hit=>now-hit[2]<10000);
     const verified=u && (u.verified==="trusted" || u.verified>now) && !u.closed && !u.blockedUntil && !(u.cooldown>now);
-    const album=x.group && (verified || v.media?.groups?.some(g=>g[0]===x.group && now-g[1]<60000));
-    v.left=row?Math.min(45,v.left+Math.max(0,now-row.stamp)*45/60000):45;
-    // Telegram timestamps are only a hint for scheduling. Never mint tokens,
-    // bypass daily caps or authorize traffic from a client-supplied timestamp.
-    const next=(v.at??(now-1000))+1000;
-    const stamped=x.sent && x.sent*1000<=now+1000 && x.sent*1000>=now-DAY;
-    // Distinct source seconds and consistent IDs allow pacing in either
-    // arrival order. Tokens, actual release time and queue bounds still apply.
-    const recent=(v.line||[]).filter(slot=>slot.at>now-1000);
-    const consistent=s=>s.sent && (x.sent>s.sent && x.mid>s.mid || x.sent<s.sent && x.mid<s.mid);
-    const paced=!x.group && stamped && next>now && consistent(v) && recent.every(consistent);
-    const hold=!x.group && stamped && verified && !x.start && x.sent*1000<now-60000 && next<=now;
-    if(paced && (next-now>15000 || v.left<1 || recent.length>=16)) return "backlog";
-    const eligible=v.left>=1 && (next<=now || album || paced);
-    const accepted=media ? admitMedia(v,m,x,now,eligible,block,verified) : eligible;
-    // No write for a duplicate rejection or an exhausted personal budget.
+    // The first admitted item pays for the group. Even with zero tokens,
+    // later items must still reach their own media and attachment checks.
+    const continuation=x.group && v.media?.groups?.some(g=>g[0]===x.group && now-g[1]<60000);
+    const plan=continuation?null:ratePlan(v,x,now,verified,verified && u.verified==="trusted");
+    const eligible=!plan?.reason;
+    const accepted=media ? admitMedia(v,m,x,now,eligible,block,verified) : eligible || "rate";
     if(accepted===null) return null;
     if(accepted==="tail") return "groups";
-    if(accepted) {
-      v.left--;
-      if(!album) {
-        v.at=hold ? now+400 : Math.max(next,now);
-        v.sent=stamped?x.sent:0;
-        v.mid=x.mid;
-        delete v.line;
-        if(paced || hold) {
-          x.readyAt=v.at;
-          if(onPaced) {
-            // Only move tasks that are still waiting for their first turn.
-            // Slot IDs are local to this user's bounded, persisted rate row.
-            const later=recent.filter(s=>s.id && s.at>now && s.mid>x.mid);
-            if(later.length) {
-              x.readyAt=later[0].at;
-              this.run("UPDATE tasks SET due=due+1000 WHERE phase='ready' AND tries=0 AND due>? AND id IN ("+
-                later.map(()=>"?").join(",")+")",now,...later.map(s=>s.id));
-              for(const s of later) s.at+=1000;
-            }
-            onPaced(task=>{
-              recent.push({sent:x.sent,mid:x.mid,at:x.readyAt,id:task});
-              v.line=recent.sort((a,b)=>a.at-b.at);
-              this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
-                id,encode(v),now);
-            });
-            return true;
+    if(accepted===true && plan) {
+      const slot=chargeRate(v,x,now,plan);
+      if(slot.at>now) {
+        // Rotate only future, first-attempt slots. Reordering changes neither
+        // the set of release times nor the number of reserved tokens.
+        const later=v.line.filter(s=>s.id && s.at>now && s.mid>x.mid).sort((a,b)=>a.at-b.at);
+        if(later.length) {
+          const args=[];
+          for(let i=later.length-1;i>=0;i--) {
+            const s=later[i];
+            args.push(s.id,slot.at);
+            [s.at,slot.at]=[slot.at,s.at];
           }
-        } else if(v.sent && !x.group) v.line=[{sent:x.sent,mid:x.mid,at:v.at}];
+          this.run("UPDATE tasks SET due=CASE id "+later.map(()=>"WHEN ? THEN ?").join(" ")+
+            " END WHERE phase='ready' AND tries=0 AND due>? AND id IN ("+later.map(()=>"?").join(",")+")",
+            ...args,now,...later.map(s=>s.id));
+        }
+        x.readyAt=slot.at;
+        onPaced(task=>{slot.id=task;this.saveFlood(x.uid,v,now);});
+        return true;
       }
-    } else if(v.until>now) {
-      v.hits=[];
-      onWait?.(v.until-now,true);
-    } else if(!media) {
-      v.hits.push([x.mid,x.update,now]);
-      if(v.hits.length>=5) {
-        v.until=now+600000;
-        v.hits=[];
-        onWait?.(600000,true);
-      }
+    } else if(accepted==="rate") {
+      if(plan.reason==="backlog") return "backlog";
+      onLimit(plan);
+      strike(v,x,now,plan.window);
     }
-    this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
-      id,encode(v),now);
-    return accepted || (v.left<1 ? "tokens" : "pace");
+    if(v.until>now) {
+      v.hits=[];
+      delete v.retries;
+      onWait?.(v.until-now,true);
+    }
+    this.saveFlood(x.uid,v,now);
+    return accepted===true || (accepted==="rate"?plan.reason:"media");
   }
 
   get seenPrefix() { return this.service.generation ? this.service.generation+"|" : ""; }
@@ -287,12 +273,25 @@ export class Store {
     const sig=this.unseenSignature(x,prefix);
     if(!sig) return "duplicate";
     const maintenance=protectedCommand(x);
-    let wait=0, muted=false, scope, reason, savePaced;
+    let wait=0, muted=false, scope, reason, savePaced, limit;
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
     const deny=(kind,detail)=>{
       if(x.type!=="private") return kind==="banned"?"banned":"limited";
+      // Unavailable conversations return before the normal bucket. Bound
+      // repeated abuse here too, without charging tokens or media items.
+      if(kind==="full" || kind==="closed" || kind==="blocked") {
+        const now=this.now(), v=this.flood(x.uid)??{hits:[]};
+        if(v.until>now) { waiting(v.until-now,true);return "limited"; }
+        if(x.sent && (x.sent+1)*1000<=v.until) return "limited";
+        strike(v,x,now,true);
+        this.saveFlood(x.uid,v,now);
+        if(v.until>now) {
+          waiting(v.until-now,true);
+          kind="muted";detail=undefined;
+        }
+      }
       // Final rejection and the notification are atomic. A 503 rolls back
       // both. A new message ID remains eligible after the restriction ends.
       this.remember(x,sig);
@@ -300,7 +299,7 @@ export class Store {
         this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
         if(!scope && !muted) blocked("group",MEDIA.period);
       }
-      const queued=rejection(this,x,kind,wait,scope,reason,detail);
+      const queued=rejection(this,x,kind,wait,scope,reason,detail,limit);
       return {denied:kind,queued,wait};
     };
     return this.tx(m=>{
@@ -356,8 +355,9 @@ export class Store {
             return deny("full","待发消息已满，本条未转发，请稍后重发。");
           }
         }
-        const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{savePaced=save;});
-        if(allowed==="backlog") return deny("backlog","【积压】等待转发的消息过多，本条未转发。请稍后只补发缺少的内容。");
+        const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{savePaced=save;},plan=>{limit=plan;});
+        if(allowed==="boundary") return deny("boundary","【限流】未转发。暂停刚结束，请重发本条。");
+        if(allowed==="backlog") return deny("backlog","【积压】未转发。请稍后重发本条。");
         // A retry or an existing penalty must not generate another alert.
         if(allowed==="expired" || (allowed===null && scope!=="user")) return "limited";
         if(allowed!==true) {

@@ -1,3 +1,4 @@
+import {MAX_MUTE} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,isMedia,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import { rejection, validGroup, validAdmins } from "./issues.js";
 import { admit, circuit, plan, unavailable, warn } from "./outage.js";
@@ -217,8 +218,10 @@ export async function webhook(request, env, ctx) {
           cacheBlock(cache.buckets,blockKey(item,scope),now+ms);
       }
       const wait=Number(result.headers.get("X-Bucket-Wait"));
-      const muted=wait>60000 && (item.type==="private" || item.type==="answer");
-      if(bucket && wait>0 && wait<=(muted?MEDIA.mute:60000) && now+wait>Date.now())
+      // Never infer a mute from a retry time. An ordinary refusal must not
+      // swallow the next valid message or remaining items of an album.
+      const muted=personal && result.headers.get("X-TP-Muted")==="1";
+      if(bucket && (muted || item.type!=="private") && wait>0 && wait<=(muted?MAX_MUTE:60000) && now+wait>Date.now())
         cacheBlock(cache.buckets,muted?"mute:"+item.uid:bucket,now+wait);
       if(cache.ids.size>=256) cache.ids.delete(cache.ids.keys().next().value);
       cache.ids.set(u.update_id,Date.now()+60000);
