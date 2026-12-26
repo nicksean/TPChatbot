@@ -89,6 +89,12 @@ export function setClosed(u,closed,now) {
   u.closed=closed;
 }
 
+// Telegram timestamps have second precision. A manual release cannot
+// establish the order of two events within its own second, even at .000.
+export function previousSession(u,sent) {
+  return sent>0 && sent<=u?.reopenedSecond;
+}
+
 export function duringClosure(u,sent) {
   if(!sent || !u) return false;
   if(sent<u.closeCutoff) return true;
@@ -116,6 +122,7 @@ export function endRestriction(u,from,end,kind,now) {
 
 export function restrictionAt(u,sent,now) {
   if(!u || !sent) return;
+  if(sent===u.unbannedSecond) return "boundary";
   const cooldown=u.cooldown<=now ? u.cooldown||0 : 0;
   const end=Math.max(u.rejectBefore||0,cooldown);
   const at=sent*1000;

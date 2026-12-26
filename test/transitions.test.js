@@ -42,7 +42,9 @@ for(const group of ["","album"]) test("late private content cannot cross two clo
   const older=h.fresh(3);await h.tick(2300);await h.send(h.admin(81,"/open"));h.restart();
   await h.cold(old);await h.cold(old);await h.cold(gap);await h.cold(older);
   await h.tick(5000);await h.send(h.fresh(4));await h.tick(60000);
-  assert.deepEqual(h.sent(),[2,4]);
+  // Even the gap belonged to a session that has since ended.
+  assert.deepEqual(h.sent(),[4]);
+  assert.ok(h.notes().some(x=>x.reply_parameters?.message_id===2 && /原会话已结束/.test(x.text)));
   assert.equal(h.notes().filter(x=>x.reply_parameters?.message_id===1 && x.text.includes("未转发")).length,1);
 });
 for(const cmd of ["/pause","/ban","/close"])test("rejected protected command is final after refill: "+cmd,async t=>{
@@ -156,7 +158,9 @@ test("a confirmed pause only suppresses completed seconds for this sender",async
   assert.equal(h.stubCalls-start,1);
   await h.send(h.fresh(31,"",12));assert.equal(h.stubCalls-start,2);
   await h.cold(h.admin(0,"/resume"));await h.send(h.fresh(32));
-  assert.deepEqual(h.sent(),[32]);
+  assert.match((await h.lastResponse.json()).text,/恢复.*未转发/);
+  await h.tick(1000);await h.send(h.fresh(33));
+  assert.deepEqual(h.sent(),[33]);
 });
 
 test("no false ACK if control rejection could not be committed",async t=>{
@@ -1064,4 +1068,134 @@ test("a pause at the write reserve distinguishes the current millisecond from a 
   h.restart();await h.send(h.admin(0,"/resume"));await h.tick(2100);
   await h.cold(x);await h.cold(h.fresh(22));await h.tick(3000);
   assert.deepEqual(h.sent(),[22]);assert.equal(h.meta().pending,0);
+});
+
+for(const group of ["","pair"])for(const load of ["late","headroom","history"])
+  test("reopen never accepts unresolved previous-session messages: "+load+" "+group,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const old=group?[h.fresh(2,group),h.fresh(1,group)]:[h.fresh(1)];
+    await h.tick(4100);await h.send(h.admin(81,"/close"));await h.tick(2100);
+    if(load!=="late") {
+      h.db.tx(m=>{if(load==="headroom")m.write=56000;else m.historyCost=12800;});
+      for(const p of old) assert.equal((await h.cold(p)).status,503);
+    }
+    await h.tick(7200000);await h.send(h.admin(81,"/open"));
+    assert.equal(h.db.user(11).reopenedSecond,Math.floor(h.now()/1000));
+    await h.tick(2100);h.restart();
+    const live=h.fresh(4,"",12),fresh=h.fresh(3);
+    const responses=await Promise.all([...old,live,fresh].map(h.cold));
+    assert.deepEqual(responses.map(r=>r.status),[...old.map(()=>load==="late"?200:503),200,200]);
+    await h.tick(7500);
+    if(load!=="late"){
+      assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",old[0].update_id),undefined);
+      await h.tick(86400000-h.now()%86400000+2000);
+    }
+    h.restart();
+    for(const p of [...old,...old,live,fresh])assert.equal((await h.cold(p)).status,200);
+    await h.tick(9000);
+    assert.deepEqual(h.sent().sort(),[3,4]);assert.equal(h.meta().pending,0);
+    const notes=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(notes.length,1);
+    assert.match(notes[0].text,/原会话已结束/);
+    if(group)assert.match(notes[0].text,/只补发缺项/);
+  });
+
+for(const mode of ["close","pause","ban"])for(const tight of [false,true])
+  test("an exact manual release second cannot revive an old item: "+mode+" tight="+tight,async t=>{
+    const h=setup(t);const thread=mode==="pause"?0:81;
+    await h.send(h.admin(thread,"/"+mode));await h.tick(3000);
+    const p=h.fresh(81);
+    if(tight)h.db.tx(m=>m.write=56000);
+    assert.equal((await h.cold(p)).status,tight?503:200);
+    await h.send(h.admin(thread,"/"+({close:"open",ban:"unban",pause:"resume"})[mode]));
+    if(mode==="ban")await h.send(h.admin(81,"/trust"));
+    const same=h.fresh(82);h.restart();await h.tick(1000);
+    for(const item of [same,p,p])await h.cold(item);
+    const fresh=h.fresh(83);await h.cold(fresh);await h.tick(7000);
+    assert.deepEqual(h.sent(),[83]);assert.equal(h.meta().pending,0);
+    if(tight){
+      await h.tick(86400000-h.now()%86400000+2000);h.restart();
+      for(const item of [p,fresh,same])await h.cold(item);
+      await h.tick(6000);assert.deepEqual(h.sent(),[83]);
+    }
+  });
+
+test("old queued private jobs and duplicate /open cannot advance the confirmed session",async t=>{
+  const h=setup(t);const old=h.fresh(31);
+  await h.tick(3500);await h.send(h.admin(81,"/close"));await h.tick(2200);
+  h.override=m=>m==="reopenForumTopic"?{rejected:true}:undefined;
+  await h.send(h.admin(81,"/open"));assert.ok(h.db.user(11).closed);
+  assert.equal(h.db.user(11).reopenedSecond,undefined);
+  h.override=undefined;await h.tick(2000);await h.send(h.admin(81,"/open"));
+  const start=h.db.user(11).reopenedSecond;
+  await h.tick(2400);const next=h.fresh(32);await h.tick(2000);
+  await h.send(h.admin(81,"/open"));assert.equal(h.db.user(11).reopenedSecond,start);
+  h.db.tx(()=>h.db.push({type:"private",uid:11,mid:31,update:old.update_id,sent:old.message.date}));
+  h.restart();await h.tick(3000);await h.cold(next);await h.tick(5000);
+  assert.deepEqual(h.sent(),[32]);
+  assert.ok(h.notes().some(n=>n.reply_parameters?.message_id===31 && /未转发/.test(n.text)));
+});
+
+test("first partial pause second never invents a pre-pause send time",async t=>{
+  const h=setup(t);await h.tick(310);await h.send(h.admin(0,"/pause"));
+  await h.tick(250);const p=h.fresh(7);
+  await h.tick(3000);await h.send(h.admin(0,"/resume"));await h.tick(2300);
+  await h.cold(p);await h.cold(p);await h.tick(6000);
+  assert.equal(h.notes().length,1);
+  assert.match(h.notes()[0].text,/未转发.*状态已变化/);
+  assert.doesNotMatch(h.notes()[0].text,/暂停前/);assert.deepEqual(h.sent(),[]);
+});
+
+for(const mode of ["pause","ban","close"])for(const early of [false,true])
+  test("one album cancellation with task number and no sibling replay: "+mode+" early="+early,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const photo=h.fresh(10,"same");
+    await h.cold(photo);await h.tick(200);
+    const thread=mode==="pause"?0:81;
+    await h.send(h.admin(thread,"/"+mode));
+    await h.tick(early?1100:4800);h.restart();
+    const sibling=h.fresh(11,"same");
+    const result=await h.cold(sibling);
+    assert.equal(await result.text(),"OK");
+    await h.tick(6500);h.restart();
+    await h.send(h.admin(thread,"/"+({close:"open",pause:"resume",ban:"unban"})[mode]));
+    if(mode==="ban")await h.send(h.admin(81,"/trust"));
+    await h.tick(2400);await h.cold(sibling);await h.cold(photo);
+    await h.cold(h.fresh(12,"same",12));await h.tick(6600);
+    await h.cold(h.fresh(13,"new"));await h.tick(6200);
+    const notes=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(notes.length,1);assert.equal(notes[0].reply_parameters.message_id,10);
+    assert.match(notes[0].text,/1 项已取消.*任务 [0-9]+.*只补发缺项/);
+    assert.deepEqual(h.sent(),[12,13]);assert.equal(h.meta().pending,0);
+    assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+for(const mode of ["pause","close","ban"])
+  test("separately queued photos keep all task numbers in one cancellation: "+mode,async t=>{
+    const h=setup(t);h.seed(12,82);
+    h.bot.drain=async()=>{};
+    await h.cold(h.fresh(9,"",12));
+    const photos=[13,11,12].map(mid=>h.fresh(mid,"q"));
+    for(const p of photos)await h.cold(p);
+    await h.cold(h.admin(mode==="pause"?0:81,"/"+mode));
+    h.restart();for(let n=0;n<8;n++)await h.tick(2000);
+    h.restart();for(const p of photos)await h.cold(p);
+    await h.tick(4000);
+    const quoted=h.notes().filter(c=>c.reply_parameters);
+    assert.equal(quoted.length,1);
+    assert.match(quoted[0].text,/3 项已取消.*任务 2、3、4.*只补发缺项/);
+    assert.deepEqual(h.sent(),mode==="pause"?[]:[9]);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+test("native topic events alone do not create an administrative session boundary",async t=>{
+  const h=setup(t),p=h.fresh(1);
+  for(const event of ["forum_topic_closed","forum_topic_reopened"]){
+    await h.tick(2200);const update=h.admin(81,"");
+    update.message[event]={};update.message.date=Math.floor(h.now()/1000);
+    await h.send(update);
+  }
+  assert.equal(h.db.user(11).reopenedSecond,undefined);
+  h.restart();await h.tick(2000);await h.cold(p);await h.tick(3000);
+  assert.deepEqual(h.sent(),[1]);
 });

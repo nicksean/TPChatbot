@@ -1,4 +1,5 @@
 import {BAN_NOTICE_MS} from "./denials.js";
+import {MEDIA} from "./media.js";
 
 // All feedback is private. Only Telegram message IDs, never quoted content,
 // enter our jobs. Telegram supplies the visible quote in the source chat.
@@ -136,10 +137,32 @@ export function banNotice(db,u) {
 
 // Only a trusted internal task may request a terminal notification.
 // Never include the content of the source message, or forward it again.
-export function outcome(db,uid,text,mid) {
+export function outcome(db,uid,text,mid,cancelled) {
   const m=db.meter;
   if((m.pending||0)>=319) {m.unreported=(m.unreported||0)+1;return;}
-  db.push({type:"receipt",uid,kind:"outcome",text,mid});
+  return db.push({type:"receipt",uid,kind:"outcome",text,mid,cancelled});
+}
+
+// Behind a ready job each photo can have its own task. Only combine
+// compatible, unclaimed outcomes. Never edit a send in progress or a retry.
+export function albumOutcome(db,uid,group,cause,task,ids) {
+  const key=db.albumNoticeKey({uid,group});
+  const pending=db.run("SELECT t.id,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due IS NOT NULL",key);
+  const text=c=>"【相册有未转发项】"+cause+"，本批 "+c.count+" 项已取消。任务 "+c.tasks.join("、")+"。请核对整组，只补发缺项。";
+  if(pending) {
+    const job=JSON.parse(pending.data), c=job.cancelled;
+    if(job.type==="receipt" && job.kind==="outcome" && job.uid===uid &&
+       c?.key===key && c.cause===cause && c.count+ids.length<=MEDIA.items) {
+      c.tasks.push(task);
+      c.count+=ids.length;
+      job.text=text(c);
+      db.run("UPDATE tasks SET data=? WHERE id=?",JSON.stringify(job),pending.id);
+      return;
+    }
+  }
+  const c={key,cause,tasks:[task],count:ids.length};
+  const id=outcome(db,uid,text(c),Math.min(...ids),c);
+  if(id) db.markAlbumNotice(key,id);
 }
 
 export function receiptBody(x,now,current) {

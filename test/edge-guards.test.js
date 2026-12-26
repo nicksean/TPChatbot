@@ -69,11 +69,14 @@ test("confirmed pause rechecks new IDs in memory and isolates older replays and 
   await h.send(h.fresh(11,504));assert.deepEqual(h.forwards(),[504]);
 });
 
-test("an exact pause boundary never gives permission to discard a new message after cross-isolate resume",async t=>{
+test("an exact manual resume second is ambiguous even across isolates",async t=>{
   const h=setup(t);await h.send(h.admin(0,"/pause"));
   await h.send(h.fresh(11,1));await h.cold(h.admin(0,"/resume"));
   await h.send(h.fresh(11,2));
-  assert.deepEqual(h.forwards(),[2]);
+  assert.match((await h.lastResponse.json()).text,/恢复.*未转发/);
+  assert.deepEqual(h.forwards(),[]);
+  h.advance(1000);await h.send(h.fresh(11,3));
+  assert.deepEqual(h.forwards(),[3]);
 });
 
 test("a same-isolate resume invalidates the pause hint and preserves the boundary notice",async t=>{
@@ -150,7 +153,9 @@ test("exact pause boundaries recheck live service state without a SQL lookup per
   for(let i=2;i<=50;i++)assert.equal(await h.request(h.fresh(11,i)),200);
   assert.equal(h.db.operations,ops);
   await h.cold(h.admin(0,"/resume"));await h.send(h.fresh(11,51));
-  assert.deepEqual(h.forwards(),[51]);
+  assert.match((await h.lastResponse.json()).text,/恢复.*未转发/);
+  h.advance(1000);await h.send(h.fresh(11,52));
+  assert.deepEqual(h.forwards(),[52]);
 });
 
 test("a release at an exact second cannot be masked by another isolate's cooldown hint",async t=>{

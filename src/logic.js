@@ -1,7 +1,7 @@
 import {quote,outcome,rejection,closedText,pastClosed} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
-import {setClosed,duringClosure,endRestriction} from "./denials.js";
+import {setClosed,duringClosure,previousSession,endRestriction} from "./denials.js";
 import {MEDIA} from "./media.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
@@ -115,6 +115,11 @@ export class Logic {
     if(u.ban) return;
     if(u.closed) {
       if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,closedText(x.group),undefined,x.mid);
+      return;
+    }
+    // Recheck after the queue wakes, including old jobs without pacedEpoch.
+    if(previousSession(u,x.sent) || (x.sent && x.sent===u.unbannedSecond)) {
+      rejection(db,x,"boundary",0,undefined,undefined,"【未转发】会话状态已变更，请核对后重发。");
       return;
     }
     if(duringClosure(u,x.sent)) {
@@ -326,9 +331,12 @@ export class Logic {
       endRestriction(u,u.cooledAt,Math.min(this.now(),u.cooldown),"cooldown",this.now());
     switch(x.cmd) {
       case "/ban": u.ban=true; u.bannedAt=this.now(); u.verified=0; break;
-      case "/unban":
-        endRestriction(u,u.bannedAt,this.now(),"ban",this.now());
+      case "/unban": {
+        const now=this.now();
+        endRestriction(u,u.bannedAt,now,"ban",now);
+        u.unbannedSecond=Math.floor(now/1000);
         u.ban=false;break;
+      }
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
         if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);
@@ -355,7 +363,11 @@ export class Logic {
     const db=this.db,u=db.user(x.uid);
     if(!this.currentTopic(u,x)) return;
     delete u.topicPending;
-    setClosed(u,!confirmed || x.closed,this.now());
+    const now=this.now();
+    // Only a confirmed /open establishes a new session. Native topic
+    // events use setClosed directly and do not advance this fence.
+    if(confirmed && !x.closed) u.reopenedSecond=Math.floor(now/1000);
+    setClosed(u,!confirmed || x.closed,now);
     db.save(u);
     const action=x.closed?"关闭":"开启";
     // General remains reachable even if Telegram has closed the topic.

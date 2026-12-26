@@ -1,5 +1,5 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {beforeLimit,duringClosure,closedQuiet,activeBan,gateNotice,historyNotice,restrictionAt,covers,rememberBan,rememberWait,shortenWait} from "./denials.js";
+import {beforeLimit,duringClosure,previousSession,closedQuiet,activeBan,gateNotice,historyNotice,restrictionAt,covers,rememberBan,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome,closedText,pastClosed} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
@@ -302,14 +302,33 @@ export class Store {
 
   // This marker suppresses a second notification only. It must never
   // decide whether another item in the same album can be forwarded.
-  pauseAlbumKey(x) {
-    return x.type==="private" && x.group ? "pauseAlbum:"+this.seenPrefix+x.uid+":"+x.group : "";
+  albumNoticeKey(x) {
+    // Retain the on-disk prefix used by earlier pause-only reminders.
+    return x.group ? "pauseAlbum:"+this.seenPrefix+x.uid+":"+x.group : "";
+  }
+  // Only inspect a known waiting task, never scan the queue. A private
+  // album still waiting for its flush owns the final cancellation receipt.
+  waitingAlbum(u,k) {
+    const a=u?.albums[k];
+    if(!a?.private || !a.task) return;
+    const row=this.run("SELECT id,data FROM tasks WHERE id=? AND phase='ready' AND due IS NOT NULL",a.task);
+    if(!row) return;
+    let job;
+    try { job=JSON.parse(row.data); } catch { return; }
+    if(job?.type==="flush" && !job.actor && job.k===k && job.uid===u.uid &&
+       job.epoch===u.epoch && job.thread===u.thread && Array.isArray(job.ids) &&
+       job.ids.length && job.ids.length<=MEDIA.items) return {row,job};
+  }
+  pendingPauseAlbum(x,u) {
+    if(!u || (u.serviceEpoch||0)===(this.service.epoch||0)) return false;
+    const k=JSON.stringify([u.uid,0,0,x.group,u.epoch]);
+    return !!this.waitingAlbum(u,k);
   }
   albumNotified(key) {
     return key && this.run("SELECT 1 FROM rates WHERE id=? AND stamp>?",key,this.now()-DAY);
   }
-  markPauseAlbum(key) {
-    this.run("INSERT OR REPLACE INTO rates VALUES(?,?,?)",key,1,this.now());
+  markAlbumNotice(key,task=0) {
+    this.run("INSERT OR REPLACE INTO rates VALUES(?,?,?)",key,task,this.now());
   }
 
   admit(x,inline,onWait,onBlock,onCommit) {
@@ -324,9 +343,9 @@ export class Store {
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
-    const pauseKey=x.pausedReject && groupKey ? this.pauseAlbumKey(x) : "";
+    const pauseKey=x.pausedReject && groupKey ? this.albumNoticeKey(x) : "";
     const historical=(reason,from,end,initial)=>historyNotice(this,x,reason,from,end,LIMITS.writes*LIMITS.ingress,initial);
-    const deny=(kind,detail,history)=>{
+    const deny=(kind,detail,history,transition=false)=>{
       if(history==="stop") return {denied:"historyStop"};
       if(history==="held") return {denied:"held"};
       if(x.type!=="private") return kind==="banned"?"banned":"limited";
@@ -340,7 +359,7 @@ export class Store {
         if(v.until>now) { waiting(v.until-now,true);return "limited"; }
         if(x.sent && (x.sent+1)*1000<=v.until) return "limited";
       }
-      if(unavailable || kind==="banned" || kind==="pause" || (x.pausedReject==="late" && !history)) {
+      if(unavailable || kind==="banned" || kind==="pause" || (!history && (transition || x.pausedReject==="late"))) {
         history=gateNotice(this,user,x,kind,now,LIMITS.writes*LIMITS.ingress);
         if(history==="retry") return SKIP;
         if(history==="held" || history==="stop")
@@ -361,14 +380,18 @@ export class Store {
       // Final rejection and the notification are atomic. A 503 rolls back
       // both. A new message ID remains eligible after the restriction ends.
       this.remember(x,sig);
-      const album=pauseKey && (kind==="pause" || (kind==="late" && x.pausedReject==="late"));
+      const noticeKey=pauseKey || (groupKey && this.albumNoticeKey(x));
+      const album=noticeKey && (transition || kind==="pause" || (kind==="late" && x.pausedReject==="late"));
       if(groupKey && !album) {
         this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
         if(!scope && !muted) blocked("group",MEDIA.period);
       }
-      const notified=album && this.albumNotified(pauseKey);
+      const related=album || kind==="closed" || kind==="banned" || kind==="late" || kind==="boundary";
+      const notified=!!(noticeKey && related && (this.albumNotified(noticeKey) ||
+        (pauseKey && album && user && this.loaded.get(user)?.normalized &&
+          this.pendingPauseAlbum(x,this.user(x.uid,true)))));
       const queued=!notified && rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
-      if(queued && album) this.markPauseAlbum(pauseKey);
+      if(queued && album) this.markAlbumNotice(noticeKey);
       if(queued===true && kind==="banned") rememberBan(this,user,now);
       if(kind==="pause" && !queued && !notified) throw new BudgetError(false,60000,"notice");
       if(history) {
@@ -451,13 +474,19 @@ export class Store {
           if(x.sent<user?.refusals?.at(-1)?.end) {
             const period=user.refusals.findLast(r=>covers(r,x,this.now()));
             if(period?.changed && x.sent===period.end-1)
-              return deny("boundary","【未转发】接收状态已变更，请重发。");
+              return deny("boundary","【未转发】接收状态已变更，请重发。",undefined,x.sent===user.reopenedSecond);
             if(period) return {denied:"held",range:period};
           }
           const closure=duringClosure(user,x.sent);
-          if(closure)
+          if(closure && x.sent!==user.reopenedSecond)
             return deny("late",pastClosed,
               Array.isArray(closure) && historical("closed",closure[0]+1,closure[1]-1,closure[2]));
+          // No evidence that an unresolved pre-close submission was ever
+          // processed. Keep exact identity and the local write reserve.
+          if(previousSession(user,x.sent))
+            return deny("boundary",x.sent===user.reopenedSecond ?
+              "【未转发】会话刚重开，请核对后重发。" : "【未转发】原会话已结束，请核对后重发。",
+              undefined,true);
           // An older, completed cutoff is final even across a later pause
           // or ban. A pre-pause submission without that proof still needs
           // the normal notification transaction below.
@@ -474,10 +503,12 @@ export class Store {
               beforeLimit(sent,m.mediaStoppedAt,m.mediaStop,at));
             if(restriction!=="boundary" && (priorMute || priorMedia))
               return deny("late","【未转发】消息延迟到达，请核对后补发。",historical("prior",x.sent,x.sent+1));
-            return deny("pause","【未转发】暂停前未完成接收，请核对后补发。");
+            return deny("pause",sent+1000>at ?
+              "【未转发】服务状态已变化，请核对后补发。" :
+              "【未转发】暂停前未完成接收，请核对后补发。");
           }
           if(restriction==="boundary")
-            return deny("boundary","【未转发】接收状态已变更，请重发。");
+            return deny("boundary","【未转发】接收状态已变更，请重发。",undefined,x.sent===user?.unbannedSecond);
         }
         if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
           wait=user.cooldown-this.now();
@@ -630,7 +661,9 @@ export class Store {
   }
   sendAlbum(id,job,ids) {
     const data={...job,type:"send",ids:ids.sort((a,b)=>a-b)};
-    delete data.k;
+    // Keep the private album key for cancellation only. Never parse it
+    // on the successful delivery path.
+    if(job.actor) delete data.k;
     delete data.key;
     delete data.last;
     if(this.meter.pending===1) {

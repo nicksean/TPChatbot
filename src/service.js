@@ -35,8 +35,12 @@ export function changeService(db,x,now) {
       delete next.staffWarned;
     }
     next.epoch=(old.epoch||0)+1;
+    delete next.resumedSecond;
     next.until=x.minutes ? Math.ceil(now/1000)*1000+x.minutes*60000 : -1;
-  } else if(paused(old,now)) next.until=now;
+  } else if(paused(old,now)) {
+    next.until=now;
+    next.resumedSecond=Math.floor(now/1000);
+  }
   db.tx(m=>{ m.service=next; });
   db.serviceCache=next;
   return next;

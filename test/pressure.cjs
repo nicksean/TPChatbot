@@ -108,6 +108,9 @@ export class Load extends DurableObject {
         k===1960 && !mode.startsWith("/policy-still")?"/resume":null;
       if(cmd) await this.run({type:"admin",uid:33,thread:ban?(k===300?91:93):0,cmd,mid:k,
         update:k+100000,sent:this.clock/1000});
+      // Prefill with fresh traffic, not a manual release-second ambiguity.
+      // The outer clock returns to its 30 s grid after this update.
+      if(cmd==="/resume")this.clock+=1100;
       return;
     }
     if(mode.startsWith("/gate-")) {
@@ -274,6 +277,17 @@ export class Load extends DurableObject {
     if(end.pending || end.received!==this.prior.received || (!low && !midLoad && end.api!==this.prior.api))
       throw Error("Historical messages consumed live admissions or queued work");
     const write=end.write;
+    let old;
+    if(mode==="/gate-before") {
+      // Real usage, not a seeded counter. The first rejection was a local
+      // retry; reopening must not make the same old message admissible.
+      await this.run({type:"admin",uid:33,thread:91,cmd:"/open",mid:1999,update:101999,sent:Math.floor(this.clock/1000)});
+      this.clock+=2100;this.bot=this.restart();
+      old={type:"private",uid:11,mid:20001,update:20001,sent:(this.start+2*DAY)/1000+15030};
+      const r=await this.bot.accept({...old,botId:"555"});
+      if(this.bot.db.user(11).closed || r.status!==503 || r.headers.get("X-TP-Limit")!=="local" ||
+         r.headers.has("X-TP-Ack") || !this.bot.db.unseenSignature(old))throw Error("Reopen crossed session");
+    }
     const x={type:"private",uid:12,mid:32000,update:32000,sent:Math.floor(this.clock/1000)};
     await this.run(x);
     const live=this.forwards.slice();
@@ -285,6 +299,11 @@ export class Load extends DurableObject {
     await this.run(x);
     this.clock+=5000;
     await this.run(x);
+    if(old) {
+      await this.run(old);this.clock+=5000;
+      await this.run(old);
+      if(this.bot.db.unseenSignature(old)!==null)throw Error("Unresolved previous session after UTC reset");
+    }
     return Response.json({seq:this.seq,prior:this.prior.write,write,live,final:this.forwards,pending:stats().pending});
   }
   async fetch(req){

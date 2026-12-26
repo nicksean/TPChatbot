@@ -1,4 +1,4 @@
-import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
+import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,albumOutcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
 import {setClosed,hasWriteRoom} from "./denials.js";
 import {staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
@@ -140,7 +140,7 @@ export class Engine extends Logic {
           this.quietUntil=this.tomorrow();
           return "limited";
         }
-        const album=db.pauseAlbumKey(x);
+        const album=db.albumNoticeKey(x);
         if(db.albumNotified(album)) return "limited";
         // Inline notices have their own daily cap, but must leave the same
         // SQL headroom as queued denials for traffic after /resume.
@@ -148,13 +148,14 @@ export class Engine extends Logic {
           if(!boundary && x.sent*1000>m.service.pausedAt && x.sent*1000<now) return {denied:"held"};
           return SKIP;
         }
-        const u=db.user(x.uid);
+        const u=db.user(x.uid,true);
+        if(album && db.pendingPauseAlbum(x,u)) return "limited";
         if(u?.ban || u?.cooldown>now || db.quiet(x.uid) || (!u && this.env.LEGACY_MODE==="import") ||
            !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
         // If the same-second update returns after resume, the disposition
         // is already final. Store identifiers only, inside the notice budget.
         if(x.type==="private" && x.sent && sig) db.remember(x,sig);
-        if(album) db.markPauseAlbum(album);
+        if(album) db.markAlbumNotice(album);
         m.pauseNotices=(m.pauseNotices||0)+1;
         m.api++;
         return "notify";
@@ -230,7 +231,7 @@ export class Engine extends Logic {
       const blocked=mediaBlock(this.mutedUntil,x,now);
       if(blocked) { this.db.noteReject(x); return blockedMedia(blocked); }
       if(business(x)) {
-        const active=paused(state,now), old=x.sent && x.sent*1000<state.until;
+        const active=paused(state,now), old=x.sent && (x.sent*1000<state.until || x.sent===state.resumedSecond);
         // A confirmed, active pause and an already suppressed reminder have
         // the same result for both duplicates and new in-pause messages.
         // Keep older or ambiguous submissions on the reconciliation path.
@@ -608,6 +609,7 @@ export class Engine extends Logic {
           return this.notify(this.group,"未找到继承的封禁。当前话题请在话题内使用 /unban。");
         u.ban=false;
         u.rejectBefore=this.now();
+        u.unbannedSecond=Math.floor(u.rejectBefore/1000);
         u.restrictionKind="ban";
         db.save(u);
         this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
@@ -621,10 +623,10 @@ export class Engine extends Logic {
       catch(e) { if(e instanceof InvalidUser) throw e; return retry(5); }
       if(!u) return fail("unmapped");
       db.delivery(()=>{
-        if(x.type==="private" && (u.ban || (x.pacedEpoch && x.pacedEpoch!==u.epoch))) {
+        if(x.type==="private" && (u.ban || (x.group && u.closed) || (x.pacedEpoch && x.pacedEpoch!==u.epoch))) {
           if(!u.lastActive && !db.inheritedBan(u)) db.save(u);
           if(u.ban && this.env.LEGACY_MODE==="import") return db.finish(row);
-          return this.cancel(row,x,"会话状态已改变");
+          return this.cancel(row,x,x.group && u.ban?"已封禁（BAN）":x.group && u.closed?"对话已关闭":"会话状态已改变");
         }
         if(x.type==="admin" && !x.cmd && !x.event && !this.canReply(u,x))
           return this.cancel(row,x,"会话状态已改变");
@@ -642,6 +644,14 @@ export class Engine extends Logic {
             return staffReport(db,x,"superseded",row.id);
           }
           db.finish(row);
+          // Resolve only this user's waiting private albums, in the same
+          // transaction as the control. A sibling cannot race the receipt.
+          if(x.cmd==="/close" || (x.cmd==="/ban" && !before)) {
+            for(const k of Object.keys(u.albums)) {
+              const a=db.waitingAlbum(u,k);
+              if(a) this.cancel(a.row,a.job,x.cmd==="/ban"?"已封禁（BAN）":"对话已关闭");
+            }
+          }
           this.manage(u,x);
           db.save(u);
           if(!before && u.ban) banNotice(db,u);
@@ -873,6 +883,12 @@ export class Engine extends Logic {
     if(!(x.type==="send" || x.type==="flush" || (x.type==="private" && !x.start))) return db.finish(row);
     const ids=x.ids||[x.mid];
     db.finish(row,"cancelled");
+    let group=x.group;
+    if(!group && x.k) {
+      // Older private flush tasks only carried the JSON album key.
+      try { group=JSON.parse(x.k)[3]; } catch { /* keep the task receipt */ }
+    }
+    if(group) return albumOutcome(db,x.uid,group,cause,row.id,ids);
     outcome(db,x.uid,"【未转发】"+cause+"，本批 "+ids.length+" 项已取消。任务 "+row.id,Math.min(...ids));
   }
   fail(row,x,reason,code,count) {
