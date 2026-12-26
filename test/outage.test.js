@@ -622,3 +622,30 @@ test("local retries do not trip the shared circuit or strand a probe",async t=>{
   await h.pump();assert.equal(h.count("forwardMessage"),1);
   assert.equal(h.out.length,0);
 });
+
+for(const kind of ["ban","pause"]) test("local refusal backpressure leaves the real Worker healthy: "+kind,async t=>{
+  const h=scenario(t);await h.warm();h.seed(11,81);h.seed(12,82);
+  t.after(()=>h.raw.close());
+  const old=h.fresh(11,71);
+  h.advance(2200);
+  await h.send(h.admin(kind==="ban"?81:0,"/"+kind));
+  h.advance(2400);
+  if(kind==="pause") await h.send(h.admin(0,"/resume"));
+  h.advance(2000);
+  h.db.tx(m=>m.write=56000);
+  if(kind==="ban") assert.equal((await h.post(h.fresh(11,72))).status,200);
+  for(let i=0;i<8;i++){
+    const r=await h.post(old);
+    assert.equal(r.status,503);
+    assert.equal(await r.text(),"");
+    await h.pump();
+    assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",old.update_id),undefined);
+    h.advance(1000);
+  }
+  const live=h.fresh(12,73);
+  assert.equal((await h.post(live)).status,200);await h.pump();
+  h.restart();
+  assert.equal((await h.post(live,{...h.env})).status,200);await h.pump();
+  assert.deepEqual(h.out,[]);
+  assert.deepEqual(h.calls.filter(c=>c.method.startsWith("forward")).map(c=>[c.from_chat_id,c.message_id]),[[12,73]]);
+});

@@ -1,5 +1,5 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {beforeLimit,duringClosure,closedQuiet,gateNotice,historyNotice,restrictionAt,covers,rememberWait,shortenWait} from "./denials.js";
+import {beforeLimit,duringClosure,closedQuiet,activeBan,gateNotice,historyNotice,restrictionAt,covers,rememberBan,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome,closedText,pastClosed} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
@@ -33,7 +33,7 @@ export class ScopeError extends Error {}
 export class QueueFull extends Error {}
 export class InvalidUser extends Error {}
 const encode = JSON.stringify;
-const SKIP=Symbol("no maintenance due");
+export const SKIP=Symbol("skip write");
 
 export class Store {
   constructor(ctx,env,now) {
@@ -300,6 +300,18 @@ export class Store {
       x.update,sig,this.now());
   }
 
+  // This marker suppresses a second notification only. It must never
+  // decide whether another item in the same album can be forwarded.
+  pauseAlbumKey(x) {
+    return x.type==="private" && x.group ? "pauseAlbum:"+this.seenPrefix+x.uid+":"+x.group : "";
+  }
+  albumNotified(key) {
+    return key && this.run("SELECT 1 FROM rates WHERE id=? AND stamp>?",key,this.now()-DAY);
+  }
+  markPauseAlbum(key) {
+    this.run("INSERT OR REPLACE INTO rates VALUES(?,?,?)",key,1,this.now());
+  }
+
   admit(x,inline,onWait,onBlock,onCommit) {
     const prefix=this.seenPrefix;
     const guard=this.waits.get(x.uid);
@@ -312,21 +324,29 @@ export class Store {
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
+    const pauseKey=x.pausedReject && groupKey ? this.pauseAlbumKey(x) : "";
     const historical=(reason,from,end,initial)=>historyNotice(this,x,reason,from,end,LIMITS.writes*LIMITS.ingress,initial);
     const deny=(kind,detail,history)=>{
       if(history==="stop") return {denied:"historyStop"};
       if(history==="held") return {denied:"held"};
       if(x.type!=="private") return kind==="banned"?"banned":"limited";
-      // Unavailable conversations return before the normal bucket. Bound
-      // repeated abuse here too, without charging tokens or media items.
-      if(kind==="full" || kind==="closed" || kind==="blocked") {
-        const now=this.now(), v=this.flood(x.uid)??{hits:[]};
+      // Check the shared write reserve before any mutable denial work.
+      // Keep the existing strike rules separate from ban/pause accounting.
+      const unavailable=kind==="full" || kind==="closed" || kind==="blocked";
+      const now=this.now();
+      let v;
+      if(unavailable) {
+        v=this.flood(x.uid)??{hits:[]};
         if(v.until>now) { waiting(v.until-now,true);return "limited"; }
         if(x.sent && (x.sent+1)*1000<=v.until) return "limited";
+      }
+      if(unavailable || kind==="banned" || kind==="pause" || (x.pausedReject==="late" && !history)) {
         history=gateNotice(this,user,x,kind,now,LIMITS.writes*LIMITS.ingress);
         if(history==="retry") return SKIP;
-        if(history==="held") return {denied:"held"};
-        if(history==="stop") return {denied:"historyStop"};
+        if(history==="held" || history==="stop")
+          return {denied:history==="held"?"held":"historyStop",banFrom:kind==="banned"?user.bannedAt:undefined};
+      }
+      if(unavailable) {
         strike(v,x,now,true);
         let until=now+900000;
         if(kind==="full") until=Math.min(until,user.challenge?.until??until);
@@ -341,16 +361,21 @@ export class Store {
       // Final rejection and the notification are atomic. A 503 rolls back
       // both. A new message ID remains eligible after the restriction ends.
       this.remember(x,sig);
-      if(groupKey) {
+      const album=pauseKey && (kind==="pause" || (kind==="late" && x.pausedReject==="late"));
+      if(groupKey && !album) {
         this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
         if(!scope && !muted) blocked("group",MEDIA.period);
       }
-      const queued=rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
+      const notified=album && this.albumNotified(pauseKey);
+      const queued=!notified && rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
+      if(queued && album) this.markPauseAlbum(pauseKey);
+      if(queued===true && kind==="banned") rememberBan(this,user,now);
+      if(kind==="pause" && !queued && !notified) throw new BudgetError(false,60000,"notice");
       if(history) {
         const m=this.meter;
         m.historyCost=(m.historyCost||0)+m.write-history.before+2+(queued===true?32:0);
       }
-      return {denied:kind,queued,wait,range:range||limit?.range};
+      return {denied:kind,queued,wait,range:range||limit?.range,banFrom:kind==="banned"?user.bannedAt:undefined};
     };
     const result=this.tx(m=>{
       if(x.recipient && x.recipient!==m.botName)
@@ -367,6 +392,13 @@ export class Store {
         if(groupKey && this.run("SELECT 1 FROM rates WHERE id=?",groupKey)) {
           blocked("group",MEDIA.period);return "limited";
         }
+        // Check a committed warning window before a later unban or pause
+        // can reclassify its retries. Never infer an album-wide decision.
+        if(x.type==="private" && x.sent<user?.refusals?.at(-1)?.end &&
+           ((x.sent+1)*1000<=this.now() || activeBan(user,x,this.now())) &&
+           user.refusals.some(r=>r.kind==="ban" && x.sent>=r.from && x.sent<r.end &&
+             !(r.changed && x.sent===r.end-1)))
+          return {denied:"held",banFrom:user.ban?user.bannedAt:undefined};
         // Only older dated messages can belong to a prior completed
         // restriction. They still face the ban below before any admission.
         if(user?.ban && !(x.type==="private" && x.sent && (x.sent+1)*1000<=user.bannedAt))
@@ -398,6 +430,7 @@ export class Store {
           if(pausedFlood?.until>this.now()) return "limited";
           if(x.pausedReject==="late") {
             const p=pauseAt(m.service,x.sent,this.now());
+            if(p && this.albumNotified(pauseKey)) return {denied:"held"};
             return deny("late","【未转发】发送时服务暂停。不会自动补发，请核对后重发。",
               p && historical("pause",Math.floor(p.pausedAt/1000)+1,Math.floor(p.until/1000)));
           }
@@ -441,9 +474,7 @@ export class Store {
               beforeLimit(sent,m.mediaStoppedAt,m.mediaStop,at));
             if(restriction!=="boundary" && (priorMute || priorMedia))
               return deny("late","【未转发】消息延迟到达，请核对后补发。",historical("prior",x.sent,x.sent+1));
-            const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
-            if(!r.queued) throw new BudgetError(false,60000,"notice");
-            return r;
+            return deny("pause","【未转发】暂停前未完成接收，请核对后补发。");
           }
           if(restriction==="boundary")
             return deny("boundary","【未转发】接收状态已变更，请重发。");

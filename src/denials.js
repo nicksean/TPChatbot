@@ -7,6 +7,20 @@ export function covers(range,x,now) {
     (!x.start || range.kind!=="full") && x.sent>=range.from && x.sent<range.end && x.sent*1000<=now;
 }
 
+// A queued ban receipt already spends the hourly warning. Persist that
+// same interval, not the individual messages refused while it is in force.
+export const BAN_NOTICE_MS=3600000;
+export function rememberBan(db,u,now) {
+  if(!u?.ban || !(u.bannedAt>0 && u.bannedAt<=now)) return;
+  const from=Math.max(Math.ceil(now/1000),Math.floor(u.bannedAt/1000)+1);
+  const end=Math.floor((now+BAN_NOTICE_MS)/1000);
+  const history=(u.refusals||[]).filter(r=>r.end*1000>now-86400000);
+  if(history.length>=192 || history.at(-1)?.end>from) return;
+  history.push({kind:"ban",from,end,groups:true});
+  u.refusals=history;
+  db.save(u);
+}
+
 export function rememberWait(db,u,v,x,kind,until,now) {
   if(!u || !x.sent || (x.group && kind==="window") || v.until>now || x.sent*1000>now || x.sent*1000<now-5000) return;
   const streak=v.refused;
@@ -41,7 +55,7 @@ export function rememberWait(db,u,v,x,kind,until,now) {
 export function shortenWait(u,now,reset=false) {
   const r=u.refusals?.at(-1);
   if(!r || r.end*1000<=now) return;
-  if(reset || u.ban || (r.kind==="closed" && !u.closed) ||
+  if(reset || (r.kind==="ban" ? !u.ban : u.ban) || (r.kind==="closed" && !u.closed) ||
       (r.kind==="blocked" && !(u.blockedUntil>now)) ||
       (r.kind==="full" && u.pending.length<((u.verified==="trusted" || u.verified>now)?10:5)) ||
       (r.kind==="window" && (u.closed || u.blockedUntil>now || (!r.trusted && u.verified==="trusted")))) {
@@ -143,8 +157,11 @@ export function beforeLimit(sent,start,end,now) {
 // Only final rejections after the identity and transition checks qualify.
 // For a pre-cutoff message the decision covers just its own complete second.
 const HISTORY_COST=12800, LIVE_HEADROOM=4096;
+export function hasWriteRoom(m,ceiling) {
+  return m.write<ceiling-LIVE_HEADROOM;
+}
 function room(m,ceiling) {
-  return (m.historyCost||0)+64<=HISTORY_COST && m.write<ceiling-LIVE_HEADROOM;
+  return (m.historyCost||0)+64<=HISTORY_COST && hasWriteRoom(m,ceiling);
 }
 
 // Only closedAt proves an interval that survives a later reopen. A full
@@ -161,8 +178,19 @@ export function closedQuiet(u,x,m,now) {
     closedHistory(u,x,now);
 }
 
+export function activeBan(u,x,now) {
+  return u?.ban && u.bannedAt>0 && x.sent*1000>u.bannedAt && x.sent*1000<now;
+}
+
 export function gateNotice(db,u,x,kind,now,ceiling) {
   const m=db.meter;
+  // The ban is still in force at receipt. Its future release cutoff is
+  // at least now, so a strictly earlier timestamp cannot become admissible.
+  // Ties, unknown starts and pre-ban messages still need exact identity.
+  if(kind==="banned" && activeBan(u,x,now)) {
+    if(x.sent<m.historyThrough) return "held";
+    if(!room(m,ceiling)) return stopHistory(m);
+  }
   if(kind==="closed" && closedHistory(u,x,now)) {
     if(closedQuiet(u,x,m,now)) return "held";
     if(!room(m,ceiling)) return stopHistory(m);

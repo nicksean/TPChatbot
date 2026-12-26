@@ -1,3 +1,5 @@
+import {BAN_NOTICE_MS} from "./denials.js";
+
 // All feedback is private. Only Telegram message IDs, never quoted content,
 // enter our jobs. Telegram supplies the visible quote in the source chat.
 export const quote=mid=>mid ? {reply_parameters:{message_id:mid,allow_sending_without_reply:true}} : {};
@@ -13,6 +15,7 @@ export function apiCeiling(limits,tier="ordinary") {
   return tier==="admin"?max:tier==="outcome"?max-admin:max-admin-outcomes;
 }
 
+export const pausedAlbum="【相册有未转发项】服务已暂停。恢复后请核对整组，只补发缺项。";
 export const closedText=album=>album ?
   "【相册有未转发项】对话已关闭，不会自动补发。管理员重开后请核对整组，只补发缺项。" :
   "【未转发】对话已关闭，不暂存消息。不会自动补发，请等管理员重开后再发。";
@@ -43,7 +46,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit,historyLast) 
     retryAt=db.now()+wait;
   } else if(detail) text=detail;
   else if(kind==="banned") {
-    period=3600000;
+    period=BAN_NOTICE_MS;
     text="【封禁（BAN）】未转发。封禁期间不接收、不暂存消息。解封后不会自动发送。";
   } else if(kind==="muted") {
     text="【限流】未转发。连续超速，";
@@ -142,7 +145,7 @@ export function outcome(db,uid,text,mid) {
 export function receiptBody(x,now,current) {
   let text=x.text, supplement=false;
   if(current?.ban) text="【封禁（BAN）】未转发。当前已封禁，解封后不会自动发送。";
-  else if(current?.paused) text="【未转发】服务已暂停，不会自动补发。请恢复后重新发送。";
+  else if(current?.paused) text=x.album ? pausedAlbum : "【未转发】服务已暂停，不会自动补发。请恢复后重新发送。";
   else if(current?.until>now && x.kind!=="muted")
     text="【限流】未转发。暂停接收 "+duration(current.until-now,true)+"。";
   else if(current?.closed && x.kind!=="muted") text=closedText(x.album);
@@ -166,7 +169,7 @@ export function receiptBody(x,now,current) {
   else if(x.kind==="full" && !current?.full) text="【未转发】当时暂存已满，请核对后补发。";
   else if(x.kind==="blocked") text="【未转发】当时话题待核对，请核对后补发。";
   else if(x.kind==="daily" && current?.dayChanged) text="【未转发】当时媒体额度已满，请核对后补发。";
-  else if(x.album && (x.kind==="late" || x.kind==="boundary")) {
+  else if(x.album && (x.kind==="late" || x.kind==="boundary" || x.kind==="pause")) {
     // A single quoted ID can represent missing siblings. Previously
     // forwarded items must never be described as failed or sent again.
     text=text.replace(/，请(?:核对后)?(?:补发|重发(?:本条)?)。$/,"。")+"请核对整组相册，只补发缺项。";

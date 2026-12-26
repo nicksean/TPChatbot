@@ -225,8 +225,9 @@ export async function webhook(request, env, ctx) {
     const revocable=cache.bans.get(item.uid);
     const cooling=item.type==="private" && cache.cooldowns.get(item.uid);
     const confirmed=hint=>hint?.until>now && (!item.sent || (item.sent+1)*1000<=hint.at);
+    const banned=confirmed(revocable) && (!item.sent || (revocable.from>0 && item.sent*1000>revocable.from));
     if(confirmed(cooling) ||
-       (personal && (confirmed(revocable) || cache.buckets.get("mute:"+item.uid)>now)) ||
+       (personal && (banned || cache.buckets.get("mute:"+item.uid)>now)) ||
        (bucket && cache.buckets.get(bucket)>now) || mediaBlock(cache.buckets,item,now)) {
       if(isMedia(item)) {
         const day=Math.floor(now/86400000);
@@ -291,7 +292,8 @@ export async function webhook(request, env, ctx) {
         cache.recheckUntil=Date.now()+BAN_HINT_MS;
       } else if(personal && now>=cache.recheckUntil &&
                 Number(result.headers.get("X-Ban-Wait"))===BAN_HINT_MS && now+BAN_HINT_MS>Date.now()) {
-        cacheBlock(cache.bans,item.uid,{at:now,until:now+BAN_HINT_MS});
+        const from=Number(result.headers.get("X-TP-Ban-From"));
+        cacheBlock(cache.bans,item.uid,{at:now,from,until:now+BAN_HINT_MS});
       }
       const cooldown=Number(result.headers.get("X-Cooldown-Wait"));
       if(item.type==="private" && now>=cache.recheckUntil && cooldown>0)

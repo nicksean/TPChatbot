@@ -1,5 +1,5 @@
-import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody,closedText} from "./feedback.js";
-import {setClosed} from "./denials.js";
+import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
+import {setClosed,hasWriteRoom} from "./denials.js";
 import {staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
@@ -9,7 +9,7 @@ import {business,control,protectedCommand,paused,pauseAt,changeService,report} f
 import {coordinate,prepay} from "./alerts.js";
 import {confirmation} from "./outage.js";
 import {telegram} from "./edge.js";
-import {Store, ScopeError, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
+import {Store, SKIP, ScopeError, BudgetError, QueueFull, InvalidUser, DAY, LIMITS, intakeLimit} from "./store.js";
 import {Logic} from "./logic.js";
 export {webhook} from "./edge.js";
 
@@ -23,7 +23,8 @@ const waiting = (ms,muted=false) => new Response(null,{headers:{"X-Bucket-Wait":
 const blockedMedia = ({scope,ms}) => new Response(null,{headers:{
   "X-Media-Block":scope,"X-Media-Wait":String(ms)
 }});
-function banHint(res) {
+function banHint(res,from) {
+  if(from>0) res.headers.set("X-TP-Ban-From",String(from));
   res.headers.set("X-Ban-Wait",String(BAN_HINT_MS));
   return res;
 }
@@ -139,16 +140,27 @@ export class Engine extends Logic {
           this.quietUntil=this.tomorrow();
           return "limited";
         }
+        const album=db.pauseAlbumKey(x);
+        if(db.albumNotified(album)) return "limited";
+        // Inline notices have their own daily cap, but must leave the same
+        // SQL headroom as queued denials for traffic after /resume.
+        if(x.type==="private" && x.sent && !hasWriteRoom(m,LIMITS.writes*LIMITS.ingress)) {
+          if(!boundary && x.sent*1000>m.service.pausedAt && x.sent*1000<now) return {denied:"held"};
+          return SKIP;
+        }
         const u=db.user(x.uid);
         if(u?.ban || u?.cooldown>now || db.quiet(x.uid) || (!u && this.env.LEGACY_MODE==="import") ||
            !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
         // If the same-second update returns after resume, the disposition
         // is already final. Store identifiers only, inside the notice budget.
         if(x.type==="private" && x.sent && sig) db.remember(x,sig);
+        if(album) db.markPauseAlbum(album);
         m.pauseNotices=(m.pauseNotices||0)+1;
         m.api++;
         return "notify";
       },!x.sent);
+      if(result===SKIP) throw new BudgetError(false,60000,"notice");
+      if(result?.denied==="held" || (result!=="notify" && x.group)) return silent();
       if(this.noticeUntil.size>=512) this.noticeUntil.delete(this.noticeUntil.keys().next().value);
       this.noticeUntil.set(key,now+(result==="notify"?60000:3000));
       if(result!=="notify") return silent();
@@ -158,7 +170,8 @@ export class Engine extends Logic {
       else if(!(e instanceof InvalidUser)) throw e;
       return silent();
     }
-    const text=boundary ? "服务刚恢复，本条未转发，请稍后重发。" : "【未转发】机器人暂时停止服务。暂停期间不暂存消息。恢复后不会自动补发，请重新发送。";
+    const text=x.group ? (boundary ? "【相册有未转发项】服务刚恢复。请核对整组，只补发缺项。" : pausedAlbum) :
+      boundary ? "服务刚恢复，本条未转发，请稍后重发。" : "【未转发】机器人暂时停止服务。暂停期间不暂存消息。恢复后不会自动补发，请重新发送。";
     return Response.json(x.type==="answer" ?
       {method:"answerCallbackQuery",callback_query_id:x.cb,text} :
       {method:"sendMessage",chat_id:x.uid,...quote(x.mid),text});
@@ -201,9 +214,10 @@ export class Engine extends Logic {
       if(state.cutover && x.sent && x.sent*1000<=state.cutover) return response(200);
       if(x.type==="admin" && (x.cmd || x.event) && x.sent && x.sent*1000<state.restoredAt) return response(200);
       if(x.type==="private" || x.type==="answer") {
-        if(this.db.bans.get(x.uid)>now) {
+        const ban=this.db.bans.get(x.uid);
+        if(ban?.until>now && (!x.sent || (ban.from>0 && x.sent*1000>=ban.from && x.sent*1000<now))) {
           this.db.noteReject(x);
-          return banHint(x.group ? blockedMedia({scope:"group",ms:MEDIA.period}) : response(200));
+          return banHint(x.group ? blockedMedia({scope:"group",ms:MEDIA.period}) : response(200),ban.from);
         }
         if(x.type==="private" && this.db.cooldowns.get(x.uid)>now) {
           this.db.noteReject(x);
@@ -291,8 +305,9 @@ export class Engine extends Logic {
       const denied=status.denied||status;
       if(status.denied || denied==="banned" || denied==="limited") {
         this.db.noteReject(x);
-        if(denied==="banned") {
-          if(x.type==="private") cacheBlock(this.db.bans,x.uid,now+60000);
+        const banned=denied==="banned" || status.banFrom>0;
+        if(banned) {
+          if(x.type==="private") cacheBlock(this.db.bans,x.uid,{from:status.banFrom,until:now+60000});
           // This immutable album can outlive the short, revocable ban hint.
           if(x.group) media={scope:"group",ms:MEDIA.period};
         }
@@ -317,7 +332,7 @@ export class Engine extends Logic {
         if(status.range?.trusted && status.range.end*1000>now)
           base.headers.set("X-TP-Window",status.range.from+"/"+status.range.end);
         if(denied==="recipient" && x.type==="private") base.headers.set("X-TP-Other-Bot",status.botName||"-");
-        if(denied==="banned" && x.type==="private") banHint(base);
+        if(banned && x.type==="private") banHint(base,status.banFrom);
         if(denied==="cooldown") base.headers.set("X-Cooldown-Wait",String(status.wait));
         return base;
       }

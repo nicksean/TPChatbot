@@ -100,6 +100,16 @@ export class Load extends DurableObject {
     });
   }
   async control(mode,k) {
+    if(mode.startsWith("/policy-")) {
+      if(k===201)this.seed([11,12,13]);
+      const ban=mode.startsWith("/policy-ban"),pair=mode.includes("pair");
+      const cmd=ban ? (k===300 || (pair && k===302)?"/ban":null) :
+        k===(mode==="/policy-still-album"?1995:1950)?"/pause":
+        k===1960 && !mode.startsWith("/policy-still")?"/resume":null;
+      if(cmd) await this.run({type:"admin",uid:33,thread:ban?(k===300?91:93):0,cmd,mid:k,
+        update:k+100000,sent:this.clock/1000});
+      return;
+    }
     if(mode.startsWith("/gate-")) {
       const buffer=mode==="/gate-full" || mode==="/gate-blocked";
       if(k===201)this.seed(buffer?[12]:[11,12]);
@@ -147,6 +157,66 @@ export class Load extends DurableObject {
       for(let i=0;i<3;i++)await send({type:"answer",uid:11,mid:q.mid,choice:(q.correct+1)%4,token:q.token,cb:String(99001+i),update:99001+i});
       if(!this.bot.db.user(11).cooldown)throw Error("no cooldown");
     }
+  }
+  // Exercise the remaining denial paths with natural usage counters.
+  // Unresolved arrivals must stay local even when their receipts would fit.
+  async policy(mode) {
+    const stats=()=>JSON.parse(this.bot.db.run("SELECT usage FROM config").usage);
+    const ban=mode.startsWith("/policy-ban"),pair=mode.includes("pair"),album=mode.includes("album");
+    const low=mode.endsWith("-low"),still=mode.startsWith("/policy-still"),inside=mode==="/policy-inside";
+    const single=mode==="/policy-single";
+    const count=ban?(pair?880:440):still?310:200;
+    if(!this.seq) {
+      this.seq=this.retries=0;
+      this.prior=stats();
+      const db=this.bot.db;
+      if(ban ? !db.user(11).ban || (pair && !db.user(13).ban) :
+        !db.service.pausedAt || (db.service.until===-1)!==still)throw Error("Bad policy fixture");
+      this.forwards=[];
+    }
+    for(let j=0;j<50 && this.seq<count;j++) {
+      const n=++this.seq;
+      const uid=ban?(pair && !(n%2)?13:11):single?11:20000+n;
+      const from=this.bot.db.service.pausedAt/1000;
+      const sent=ban || still?Math.floor(this.clock/1000)-(low?2:0):inside?from+10+n:from-3600+n*15;
+      const start=this.clock;
+      for(let i=0;i<(album?2:1);i++) {
+        const mid=20000+2*n+i;
+        const x={type:"private",botId:"555",uid,mid,update:mid,sent,group:album?"A"+n:"",media:album};
+        const r=await this.bot.accept({...x});
+        await Promise.all(this.jobs.splice(0));
+        if(this.bot.db.due()<=this.clock)await this.bot.drain();
+        if(r.status===503) {
+          if((low && (ban || still)) || inside || r.headers.get("X-TP-Limit")!=="local" || r.headers.has("X-TP-Ack") ||
+             !this.bot.db.unseenSignature(x))throw Error("Incorrect policy retry "+mode+" "+n);
+          this.retries++;
+          if(ban || still) {
+            // Once time advances the timestamp is provably inside the active restriction.
+            this.clock+=1200;await this.run(x);
+          }
+        } else if(r.status!==200 || (!ban && !low && !still && !inside))throw Error("False confirmation");
+      }
+      this.clock=start+(ban?(pair?30500:61000):single?61000:1500);
+    }
+    if(this.seq<count)return Response.json({step:this.seq});
+    if(still)await this.run({type:"admin",uid:33,thread:0,cmd:"/resume",mid:1999,update:101999,sent:this.clock/1000});
+    this.clock+=2000;
+    const end=stats();
+    if(end.pending || end.received!==this.prior.received+(still?1:0) || end.historyCost>12800 ||
+       end.write>=59280 || (!low && !still && end.write-this.prior.write>10) ||
+       (still && (low ? end.pauseNotices!==300 : end.pauseNotices || end.write-this.prior.write>40)) ||
+       (low && !still && !(end.historyCost>0 && end.write<55248)) ||
+       (low && !ban && !still && !(this.retries>0 && this.retries<count)) ||
+       (ban && low && !(end.denials.banned<=16)))throw Error("Policy reserve failed "+mode+" "+JSON.stringify(end));
+    const x={type:"private",uid:12,mid:32000,update:32000,sent:Math.floor(this.clock/1000)};
+    await this.run(x);
+    const live=this.forwards.slice();
+    this.bot=this.restart();this.clock+=10000;await this.run(x);
+    if(this.clock>=this.start+3*DAY)throw Error("Control must finish before midnight");
+    this.clock=this.start+3*DAY+2100;this.bot=this.restart();await this.run(x);
+    this.clock+=5000;await this.run(x);
+    return Response.json({seq:this.seq,prior:this.prior.write,write:end.write,retries:this.retries,
+      live,final:this.forwards,pending:stats().pending});
   }
   async replay(mode) {
     const db=this.bot.db;
@@ -220,16 +290,21 @@ export class Load extends DurableObject {
   async fetch(req){
     const mode=new URL(req.url).pathname;
     const media=mode.startsWith("/media");
-    const recovered=mode.startsWith("/gate-") || media || mode.startsWith("/mute") || ["/before","/gap","/cooldown","/inside"].includes(mode);
+    const policy=mode.startsWith("/policy-");
+    const recovered=policy || mode.startsWith("/gate-") || media || mode.startsWith("/mute") || ["/before","/gap","/cooldown","/inside"].includes(mode);
     if(!recovered && mode!=="/load") return this.history(mode);
     if(!this.id)this.start=this.clock;
     // Reach the last 4,096 rows of headroom by normal traffic, never by
     // seeding usage counters. Leave enough daily admissions for live users.
-    const dayThree=2*2880,stop=dayThree+(mode==="/gate-mid"?1200:mode==="/mute-mid"?1500:1968);
-    if(recovered && this.id===stop)return this.replay(mode);
+    const dayThree=2*2880,stop=dayThree+(mode==="/policy-still-album"?1999:mode==="/gate-mid"?1200:mode==="/mute-mid"?1500:1968);
+    if(recovered && this.id===stop)return policy?this.policy(mode):this.replay(mode);
     for(let j=0;j<96 && (!recovered || this.id<stop);j++){
       const n=++this.id;
       if(recovered && !media && n>dayThree)await this.control(mode,n-dayThree);
+      if(policy && ((mode.endsWith("-low") && n-dayThree>1750 && n-dayThree<1850) ||
+          this.bot.db.service.until===-1)) {
+        this.clock+=30000;continue;
+      }
       const msg={type:"private",uid:n+100,mid:n,update:n,botId:"555",sent:Math.floor(this.clock/1000)};
       // Shift the last 100 day-two admissions so all simulated photo
       // updates will be less than 24 hours old during next-day replay.
@@ -283,6 +358,20 @@ async function main(){
       assert.ok(stats.write<59280);
       assert.equal(Object.values(stats.kinds).reduce((a,b)=>a+b,0),stats.write);
       console.log("PASS day",day,stats);
+    }
+    for(const name of ["ban-pair","ban-album","ban-one","ban-pair-low","before","before-low","single","inside","still","still-low","still-album"]) {
+      if(["ban-pair","before","single","still-low"].includes(name)){await mf.dispose();mf=create();}
+      let stats;
+      for(let i=0;i<120 && !stats?.final;i++) {
+        const res=await mf.dispatchFetch("https://example.invalid/policy-"+name);
+        if(!res.ok)throw Error((await res.text()).slice(0,500));
+        stats=await res.json();
+      }
+      assert.equal(stats.prior<59280-4096,name.endsWith("-low"));
+      assert.deepEqual(stats.live,[[12,32000]]);
+      assert.deepEqual(stats.final,stats.live);
+      assert.equal(stats.pending,0);
+      console.log("PASS denial reserve",name,stats);
     }
     for(const mode of ["gate-active","gate-mid","gate-reopen","gate-before","gate-full","gate-blocked","gate-four","gate-six",
       "mute","mute-mid","mute-flow","mute-inside","media","media-inside","before","gap","cooldown","inside"]) {

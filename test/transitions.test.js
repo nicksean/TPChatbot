@@ -413,9 +413,17 @@ for(const stop of ["history","headroom"])
     await h.cold(old);const before=h.meta().write;
     assert.ok(h.meta().historyThrough);assert.equal((await h.cold(other)).status,200);
     assert.equal(h.meta().write,before);assert.equal(h.notes().length,0);
-    assert.match((await (await h.cold(boundary)).json()).text,/刚恢复/);
+    const response=await h.cold(boundary);
+    if(stop==="history") assert.match((await response.json()).text,/刚恢复/);
+    else {
+      assert.equal(response.status,503);
+      assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",boundary.update_id),undefined);
+      assert.equal(h.meta().write,before);
+    }
     await h.send(h.fresh(20,"",12));assert.deepEqual(h.sent(),[20]);
     await h.tick(86400000-h.now()%86400000+1100);h.restart();
+    if(stop==="headroom") assert.match((await (await h.cold(boundary)).json()).text,/刚恢复/);
+    assert.equal(await (await h.cold(boundary)).text(),"OK");
     await h.cold(old);await h.cold(other);
     await h.send(h.fresh(21));assert.deepEqual(h.sent(),[20,21]);
     assert.equal(h.notes().length,0);assert.equal(h.meta().historyCost,0);
@@ -547,6 +555,10 @@ test("a later cutoff cannot silently acknowledge an unresolved pre-pause message
   assert.equal((await h.cold(p)).status,503);
   assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",p.update_id),undefined);
   h.db.tx(m=>{m.firstAlerts=0;});
+  // Restoring the notification pool alone cannot spend the live SQL reserve.
+  h.restart();assert.equal((await h.cold(p)).status,503);
+  assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",p.update_id),undefined);
+  await h.tick(86400000-h.now()%86400000+2000);
   h.restart();assert.equal((await h.cold(p)).status,200);
   await h.cold(p);assert.equal(h.notes().length,1);
   assert.match(h.notes()[0].text,/未转发.*暂停/);
@@ -872,4 +884,184 @@ test("five-second active gate threshold does not widen and exact identities surv
   await h.tick(1100);await h.send(h.admin(81,"/open"));await h.tick(2200);
   h.restart();await h.cold(a);await h.cold(b);await h.cold(h.fresh(12));
   assert.deepEqual(h.sent(),[12]);
+});
+
+for(const stop of ["history","headroom"])test("active ban protects live traffic without approving unrelated identities: "+stop,async t=>{
+  const h=setup(t);h.seed(12,82);
+  const before=h.fresh(21);await h.tick(2100);
+  await h.send(h.admin(81,"/ban"));const boundary=h.fresh(22);
+  await h.tick(2300);const inside=h.fresh(23,"pair");
+  await h.tick(2000);
+  h.db.tx(m=>{if(stop==="history")m.historyCost=12800;else m.write=56000;});
+  const prior=h.meta().write;
+  assert.equal((await h.cold(inside)).status,200);
+  assert.ok(h.meta().historyThrough);
+  assert.equal(h.meta().write,prior+2);
+  // A confirmed active-ban hint cannot mask pending pre-ban submissions.
+  for(const x of [before,boundary])assert.equal(await h.request(x),503);
+  h.restart();assert.equal((await h.cold(inside)).status,200);
+  assert.equal(h.meta().write,prior+2);
+  const inspect=await h.bot.accept({type:"private",uid:11,mid:23,update:inside.update_id,
+    botId:"555",sent:inside.message.date,edge:{inspect:true}});
+  assert.equal(inspect.status,503);assert.ok(!inspect.headers.has("X-TP-Ack"));
+  await h.cold(h.fresh(24,"",12));
+  await h.send(h.admin(81,"/unban"));await h.send(h.admin(81,"/trust"));
+  await h.tick(2200);await h.cold(inside);
+  await h.cold(h.fresh(25));assert.deepEqual(h.sent(),[24,25]);
+  assert.equal(h.meta().pending,0);
+});
+
+test("ban warning persists once per hour, shortens on unban and never crosses accounts",async t=>{
+  const h=setup(t);h.seed(12,82);
+  await h.send(h.admin(81,"/ban"));await h.tick(2500);
+  const x=h.fresh(31,"same");await h.cold(x);await h.tick(2000);
+  const start=h.meta(),old=h.fresh(32);
+  assert.ok(start.historyCost>=32);
+  assert.equal(h.db.user(11).refusals.at(-1).kind,"ban");
+  for(let i=0;i<20;i++){
+    h.restart();await h.tick(62000);
+    await h.cold(h.fresh(40+i,i%2?"set"+i:""));
+  }
+  assert.equal(h.meta().write,start.write);assert.equal(h.meta().historyCost,start.historyCost);
+  await h.cold(h.fresh(31,"same",12));await h.tick(6500);
+  await h.tick(3600000-20*62000);
+  await h.cold(h.fresh(65));await h.tick(3000);
+  const replies=()=>h.notes().filter(n=>n.reply_parameters);
+  assert.deepEqual(replies().map(n=>n.reply_parameters.message_id),[31,65]);
+  await h.send(h.admin(81,"/unban"));await h.send(h.admin(81,"/trust"));
+  await h.tick(2600);h.restart();await h.cold(x);await h.cold(old);await h.cold(h.fresh(66));
+  assert.deepEqual(h.sent(),[31,66]);assert.equal(replies().length,2);
+});
+
+for(const kind of ["ban","pause"])test("rollback cannot commit a warning window, album marker or budget: "+kind,async t=>{
+  const h=setup(t);const x=h.fresh(101,"album");
+  await h.tick(2200);await h.send(h.admin(kind==="ban"?81:0,"/"+kind));await h.tick(3000);
+  if(kind==="pause")await h.send(h.admin(0,"/resume"));
+  else x.message.date=Math.floor(h.now()/1000);
+  const prior=h.meta(),sql=h.ctx.storage.sql,exec=sql.exec;
+  sql.exec=(s,...args)=>{if(s.startsWith("UPDATE config SET usage"))throw Error("rollback");return exec(s,...args);};
+  assert.equal((await h.cold(x)).status,503);sql.exec=exec;
+  assert.equal(h.meta().write,prior.write);assert.equal(h.meta().historyCost,prior.historyCost);
+  assert.equal(h.db.user(11).refusals,undefined);
+  assert.equal(h.db.run("SELECT 1 FROM rates WHERE id LIKE 'pauseAlbum:%' OR id LIKE 'reject:%'"),undefined);
+  assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",x.update_id),undefined);
+  h.restart();await h.cold(x);await h.tick(3200);await h.cold(x);
+  assert.equal(h.notes().filter(n=>n.reply_parameters).length,1);
+  assert.ok(h.meta().historyCost>=32);assert.deepEqual(h.sent(),[]);
+});
+
+for(const mode of ["pause","ban","close"])for(const phase of ["album","split","replay","fresh","race","exact"])
+  test("album delivery across "+mode+" with "+phase,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const inline=[],post=async p=>{
+      const r=await h.cold(p);assert.equal(r.status,200);
+      if(r.headers.get("content-type")?.includes("json"))inline.push(await r.json());
+    };
+    const thread=mode==="pause"?0:81;
+    const a=h.fresh(10,"g");await post(a);await h.tick(5500);await h.tick(2100);
+    const pre=h.fresh(11,"g");await h.tick(1300);await post(h.admin(thread,"/"+mode));await h.tick(2500);
+    const x=h.fresh(12,"g"),y=h.fresh(13,"g"),z=h.fresh(14);
+    if(phase==="race")await post(pre);
+    if(["fresh","replay"].includes(phase))await post(z);
+    if(phase!=="fresh")await post(x);else await post(z);
+    if(phase==="exact"){await h.tick(60500);h.restart();}
+    if(["album","replay","exact"].includes(phase))await post(y);
+    await h.tick(2500);h.restart();
+    await post(h.admin(thread,({pause:"/resume",ban:"/unban",close:"/open"})[mode]));
+    if(mode==="ban")await post(h.admin(81,"/trust"));
+    await h.tick(2300);
+    if(phase==="race")await post(pre);
+    for(const item of phase==="fresh"?[z]:[x,y,x])await post(item);
+    await h.tick(64000);h.restart();await post(h.fresh(20));await h.tick(3000);
+    await post(h.fresh(21,"",12));await h.tick(3000);
+    const album=[...inline,...h.notes()].filter(c=>c.reply_parameters?.message_id<14);
+    assert.ok(album.length<=1);
+    if(mode==="pause" && phase!=="fresh") {
+      assert.equal(album.length,1);assert.match(album[0].text,/未转发.*暂停.*核对整组.*只补发缺项/);
+    }
+    assert.deepEqual(h.sent(),[10,20,21]);assert.equal(h.meta().pending,0);
+  });
+
+const orders=a=>a.length?a.flatMap(x=>orders(a.filter(y=>x!==y)).map(r=>[x,...r])):[[]];
+const controls=orders(["close","ban","pause"]);
+for(const order of controls)for(const release of controls)
+  test("independent controls "+order+" then release "+release,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const delayed=[],expected=[];
+    const post=async x=>assert.equal((await h.cold(x)).status,200);
+    const undo={ban:"unban",pause:"resume",close:"open"};
+    for(const [i,name] of [...order,...release.map(x=>undo[x])].entries()) {
+      await post(h.admin(["pause","resume"].includes(name)?0:81,"/"+name));await h.tick(2500);
+      const u=h.db.user(11),paused=h.db.service.until===-1;
+      assert.equal(!!(u.ban || u.closed || paused),i<5);
+      if(i<5){
+        const old=h.fresh(100+i);delayed.push(h.fresh(200+i));
+        await post(old);await post(old);
+      } else await post(h.admin(81,"/trust"));
+      if(!paused)expected.push(300+i);
+      await post(h.fresh(300+i,"",12));await h.tick(2400);h.restart();
+    }
+    for(const item of delayed.reverse()){await post(item);await h.tick(1500);}
+    await h.tick(61000);h.restart();
+    const fresh=h.fresh(401);await post(fresh);await post(fresh);await h.tick(8500);
+    const out=h.calls.filter(c=>c.method.startsWith("forward")).map(c=>[c.from_chat_id,c.message_thread_id,c.message_id]);
+    assert.deepEqual(out,[...expected.map(i=>[12,82,i]),[11,81,401]]);
+    assert.equal(h.meta().pending,0);
+  });
+
+test("inline pause markers are atomic, sender scoped and never block a new item",async t=>{
+  const h=setup(t);h.seed(12,82);
+  await h.send(h.admin(0,"/pause"));await h.tick(3000);
+  const x=h.fresh(11,"same"),sql=h.ctx.storage.sql,exec=sql.exec;
+  sql.exec=(s,...args)=>{if(s.startsWith("UPDATE config SET usage"))throw Error("rollback");return exec(s,...args);};
+  assert.equal((await h.cold(x)).status,503);sql.exec=exec;
+  assert.equal(h.db.run("SELECT 1 FROM rates WHERE id LIKE 'pauseAlbum:%'"),undefined);
+  assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",x.update_id),undefined);
+  h.restart();
+  for(const item of [x,h.fresh(11,"same",12)]){
+    const notice=await (await h.cold(item)).json();
+    assert.equal(notice.chat_id,item.message.from.id);
+    assert.match(notice.text,/只补发缺项/);
+  }
+  await h.tick(61000);h.restart();
+  assert.equal(await (await h.cold(h.fresh(12,"same"))).text(),"OK");
+  await h.tick(2000);await h.send(h.admin(0,"/resume"));await h.tick(2200);
+  await h.cold(h.fresh(13,"same"));await h.tick(7200);
+  assert.deepEqual(h.sent(),[13]);assert.equal(h.meta().pending,0);
+});
+
+for(const kind of ["ban","pause","inherited"])test("concurrent refusal and live delivery at the reserve: "+kind,async t=>{
+  const h=setup(t);h.seed(12,82);
+  const before=h.fresh(11);
+  await h.tick(2400);
+  if(kind==="inherited") h.db.tx(()=>{
+    const u=h.db.user(11);u.ban=true;delete u.bannedAt;h.db.save(u);
+  });
+  else await h.send(h.admin(kind==="ban"?81:0,"/"+kind));
+  await h.tick(2400);
+  const inside=h.fresh(12,"g");
+  await h.tick(2400);
+  if(kind==="pause") await h.send(h.admin(0,"/resume"));
+  await h.tick(2400);h.db.tx(m=>m.write=56000);
+  const live=h.fresh(13,"",12);
+  const responses=await Promise.all([before,inside,live,before,live].map(h.cold));
+  assert.deepEqual(responses.map(r=>r.status),[503,kind==="inherited"?503:200,200,503,200]);
+  await h.tick(3200);h.restart();await h.cold(live);await h.tick(4100);
+  assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",before.update_id),undefined);
+  assert.deepEqual(h.sent(),[13]);assert.equal(h.meta().pending,0);
+});
+
+test("a pause at the write reserve distinguishes the current millisecond from a confirmed refusal",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(0,"/pause"));await h.tick(3000);
+  h.db.tx(m=>m.write=56000);
+  const prior=h.meta().write,x=h.fresh(21,"same");
+  assert.equal((await h.cold(x)).status,503);
+  await h.tick(1200);
+  assert.equal((await h.cold(x)).status,200);
+  assert.equal(h.meta().write,prior);
+  assert.equal(h.meta().pauseNotices||0,0);
+  h.restart();await h.send(h.admin(0,"/resume"));await h.tick(2100);
+  await h.cold(x);await h.cold(h.fresh(22));await h.tick(3000);
+  assert.deepEqual(h.sent(),[22]);assert.equal(h.meta().pending,0);
 });
