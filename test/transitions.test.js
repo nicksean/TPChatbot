@@ -1318,3 +1318,141 @@ for(const lag of [0,2400])for(const other of [false,true])
     assert.deepEqual(h.sent(),[]);assert.equal(h.meta().pending,0);
     assert.equal(await h.ctx.storage.getAlarm(),null);
   });
+
+// Use two administrators. A reply ID newer than the command does not prove
+// that the command has passed authorization or Telegram has reopened the topic.
+function staffReply(h,group="",file=false) {
+  const p=h.admin(81,group||file?"":"reply",44,group);
+  p.message.date=Math.floor(h.now()/1000);
+  if(group) p.message.photo=[{file_id:"sample"}];
+  if(file) p.message.document={file_id:"sample"};
+  return p;
+}
+
+async function holdRecovery(h,gate) {
+  await h.send(h.admin(81,"/"+gate));
+  await h.tick(2100);
+  if(gate==="ban") {
+    const started=Promise.withResolvers(),role=Promise.withResolvers();
+    h.override=m=>{
+      if(m==="getChatMember"){h.override=undefined;started.resolve();return role.promise;}
+    };
+    await h.request(h.admin(81,"/unban"));await started.promise;
+    return ()=>role.resolve({ok:true,result:{user:{id:33},status:"administrator"}});
+  }
+  const started=Promise.withResolvers(),open=Promise.withResolvers();
+  h.override=m=>{
+    if(m==="reopenForumTopic"){h.override=undefined;started.resolve();return open.promise;}
+  };
+  await h.request(h.admin(81,"/open"));await started.promise;
+  return ()=>open.resolve({ok:true,result:true});
+}
+
+for(const gate of ["ban","close"])for(const arrival of ["queued","late","tie"])
+  for(const kind of ["text","file","album"])
+    test("staff reply waits for confirmed recovery: "+[gate,arrival,kind].join(" "),async t=>{
+      const h=setup(t),finish=await holdRecovery(h,gate);
+      h.advance(1200);
+      const old=kind==="album"?[staffReply(h,"old"),staffReply(h,"old")]:[staffReply(h,"",kind==="file")];
+      assert.ok(h.db.user(11)[gate==="ban"?"ban":"closed"]);
+      if(arrival==="queued")for(const p of old)assert.equal(await h.request(p),200);
+      h.advance(2200);
+      if(arrival==="tie")for(const p of old)p.message.date=Math.floor(h.now()/1000);
+      finish();await h.pump();await h.tick(5100);h.restart();
+      for(const p of old)await h.cold(p);
+      await h.tick(5000);h.restart();
+      for(const p of old)await h.cold(p);
+      await h.tick(2000);
+      assert.deepEqual(h.copied(),[]);
+      const reports=h.notes(44);
+      assert.equal(reports.length,1);
+      assert.match(reports[0].text,/未发送.*取消.*话题 81/);
+      assert.ok(reports[0].text.includes("消息编号 "+old.map(p=>p.message.message_id).join("、")));
+      assert.equal(reports[0].protect_content,true);
+      const live=staffReply(h);
+      await h.send(live);await h.cold(live);await h.tick(4300);
+      assert.deepEqual(h.copied(),[live.message.message_id]);
+      assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+    });
+
+for(const gate of ["ban","close"])for(const reverse of [false,true])
+  test("mixed staff album keeps only new photos across restart "+gate+" reverse="+reverse,async t=>{
+    const h=setup(t),finish=await holdRecovery(h,gate);
+    h.advance(1100);
+    const old=[staffReply(h,"same"),staffReply(h,"same")];
+    h.advance(1400);finish();await h.pump();await h.tick(2000);
+    const live=[staffReply(h,"same"),staffReply(h,"same")];
+    const items=[old[0],live[1],old[1],live[0]];
+    if(reverse)items.reverse();
+    for(const p of items){await h.cold(p);h.restart();}
+    await h.tick(5100);await h.tick(5000);
+    for(const p of items)await h.cold(p);
+    await h.tick(4000);
+    assert.deepEqual(h.copied(),live.map(p=>p.message.message_id));
+    assert.equal(h.count("copyMessages"),1);
+    const notes=h.notes(44);
+    assert.equal(notes.length,1);
+    assert.match(notes[0].text,/相册有项目未发送.*消息编号 3、4。.*只补发缺项/);
+    assert.equal(h.meta().pending,0);
+  });
+
+test("old waiting staff album cannot absorb the next session's first item",async t=>{
+  const h=setup(t);
+  await h.send(staffReply(h,"same"));
+  await h.send(h.admin(81,"/close"));await h.send(h.admin(81,"/open"));
+  await h.tick(1200);
+  const fresh=staffReply(h,"same");
+  await h.send(fresh);h.restart();await h.tick(5500);await h.tick(5000);
+  assert.deepEqual(h.copied(),[fresh.message.message_id]);
+  assert.equal(h.notes(44).length,1);
+  assert.match(h.notes(44)[0].text,/消息编号 1。/);
+  assert.equal(h.meta().pending,0);
+});
+
+test("revoked staff cannot receive a merged recovery report",async t=>{
+  const h=setup(t),finish=await holdRecovery(h,"ban");
+  const a=staffReply(h,"old"),b=staffReply(h,"old");
+  h.advance(2300);finish();await h.pump();await h.tick(2100);
+  await h.send(a);await h.send(b);h.roles.delete(44);h.restart();await h.tick(4100);
+  assert.deepEqual(h.copied(),[]);assert.equal(h.notes(44).length,0);
+  assert.equal(h.meta().staffUnreported,1);assert.equal(h.meta().pending,0);
+});
+
+for(const date of ["missing","zero","ahead","normal"])for(const group of ["","a"])
+  test("private retry cannot cross a confirmed /open: "+date+" group="+group,async t=>{
+    const h=setup(t),release=await holdRole(h,"/status");
+    const p=h.fresh(41,group);
+    if(date==="missing")delete p.message.date;
+    if(date==="zero")p.message.date=0;
+    if(date==="ahead")p.message.date+=4;
+    const load=h.bot.load.bind(h.bot);
+    h.bot.load=async(uid,thread)=>{
+      if(uid===11){h.bot.load=load;throw Error("temporary read failure");}
+      return load(uid,thread);
+    };
+    await h.request(p);release();await h.pump();
+    assert.equal(h.db.next().tries,1);
+    await h.tick(500);await h.send(h.admin(81,"/close"));
+    await h.tick(700);await h.send(h.admin(81,"/open"));
+    assert.equal(h.db.user(11).reopenVersion,1);
+    h.restart();await h.tick(5900);await h.cold(p);await h.tick(4200);
+    assert.deepEqual(h.sent(),[]);
+    assert.equal(h.notes().filter(n=>n.reply_parameters?.message_id===41 && /未转发/.test(n.text)).length,1);
+    await h.send(h.fresh(42));assert.deepEqual(h.sent(),[42]);
+    assert.equal(h.meta().pending,0);
+  });
+
+test("legacy admission time backs up missing dates, failed and no-op opens do not advance the version",async t=>{
+  const h=setup(t);
+  h.db.tx(()=>h.db.push({type:"private",uid:11,mid:75},8000));
+  await h.tick(1100);await h.send(h.admin(81,"/close"));
+  h.override=m=>m==="reopenForumTopic"?{rejected:true}:undefined;
+  await h.send(h.admin(81,"/open"));assert.equal(h.db.user(11).reopenVersion,undefined);
+  h.override=undefined;await h.tick(1500);await h.send(h.admin(81,"/open"));
+  await h.tick(1600);
+  const release=await holdRole(h,"/status");
+  await h.request(h.admin(81,"/open"));await h.request(h.fresh(76));
+  release();await h.pump();h.restart();await h.tick(8500);
+  assert.equal(h.db.user(11).reopenVersion,1);assert.deepEqual(h.sent(),[76]);
+  assert.equal(h.meta().pending,0);
+});

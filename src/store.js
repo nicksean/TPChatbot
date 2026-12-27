@@ -1,6 +1,6 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
 import {beforeLimit,duringClosure,previousSession,closedQuiet,activeBan,gateNotice,historyNotice,restrictionAt,covers,rememberBan,rememberWait,shortenWait} from "./denials.js";
-import {staffReport} from "./staff.js";
+import {replyRefusal,staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome,closedText,pastClosed} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
@@ -598,6 +598,7 @@ export class Store {
         // conversation generation again before processing delayed items.
         x.pacedEpoch=user?.epoch||1;
         x.banVersion=user?.banVersion||0;
+        x.reopenVersion=user?.reopenVersion||0;
         saveRate(this.push(x,Math.max(0,x.readyAt-this.now())));
         return "delayed";
       }
@@ -616,7 +617,10 @@ export class Store {
         if(x.group && this.due()>this.now()) return "delayed";
         return "queued";
       }
-      if(x.type==="private") x.banVersion=user?.banVersion||0;
+      if(x.type==="private") {
+        x.banVersion=user?.banVersion||0;
+        x.reopenVersion=user?.reopenVersion||0;
+      }
       const id=this.push(x);
       saveRate?.(id);
       return "queued";
@@ -634,14 +638,28 @@ export class Store {
   stageStaff(x) {
     const now=this.now(), state=this.meter.service;
     const key="staff:"+JSON.stringify([state?.generation||0,state?.epoch||0,x.uid,x.thread,x.group]);
-    // Indexed pointer in the existing expiring rate table. Only an unstarted
-    // batch can change. Never append during a live role check or a retry.
-    const row=this.run("SELECT t.id,t.due,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due>?",key,now);
-    if(row) {
-      const job=JSON.parse(row.data);
+    // Read the topic and its optional waiting batch in one indexed query.
+    // Check each item before append, even if a newer photo arrived first.
+    const row=this.run("SELECT u.uid,u.thread,u.data,t.id,t.due,t.data AS batch FROM users u "+
+      "LEFT JOIN rates r ON r.id=? LEFT JOIN tasks t ON t.id=r.value AND t.phase='ready' "+
+      "AND t.tries=0 AND t.due>? WHERE u.thread=?",key,now,x.thread);
+    if(!row) return "handled";
+    let u;
+    try { u=this.decodeUser(row.uid,row); }
+    catch(e) { if(e instanceof InvalidUser) return "handled"; throw e; }
+    if(u.thread!==x.thread) return "handled";
+    const reason=replyRefusal(u,x.mid,x.sent,now);
+    if(reason) {
+      this.meter.staffCancelled=(this.meter.staffCancelled||0)+1;
+      return {denied:"staff",queued:staffReport(this,x,reason)};
+    }
+    if(row.batch) {
+      const job=JSON.parse(row.batch);
       if(job.type==="staffAlbum" && job.key===key && job.actor===x.uid && job.thread===x.thread &&
-         job.ids.length<MEDIA.items) {
+         job.uid===u.uid && job.epoch===u.epoch && job.sent!==undefined && job.ids.length<MEDIA.items) {
         job.ids.push(x.mid);
+        // Retain the minimum for a constant-size recheck after sorting/retry.
+        job.sent=Math.min(job.sent,x.sent||0);
         job.last=now;
         if(job.ids.length===MEDIA.items) {
           this.run("UPDATE tasks SET data=?,due=? WHERE id=?",encode(job),now,row.id);
@@ -651,15 +669,7 @@ export class Store {
         return {sleepUntil:row.due};
       }
     }
-    let u;
-    try { u=this.byThread(x.thread); }
-    catch(e) { if(e instanceof InvalidUser) return "handled"; throw e; }
-    if(!u) return "handled";
-    if(u.ban || u.closed || x.mid<=(u.lastControl||0)) {
-      this.meter.staffCancelled=(this.meter.staffCancelled||0)+1;
-      return {denied:"staff",queued:staffReport(this,x,"changed")};
-    }
-    const task=this.push({type:"staffAlbum",key,uid:u.uid,epoch:u.epoch,actor:x.uid,
+    const task=this.push({type:"staffAlbum",key,uid:u.uid,epoch:u.epoch,actor:x.uid,sent:x.sent||0,
       thread:x.thread,group:x.group,ids:[x.mid]},MEDIA.window);
     this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
       key,task,now);

@@ -104,6 +104,13 @@ export function liftBan(u,now) {
   u.ban=false;
 }
 
+// New queue rows carry an independent version. For older rows use their
+// original admission time, not the retry deadline or a suspect sender clock.
+export function crossedReopen(u,x,born) {
+  return x.reopenVersion===undefined ? Math.floor(born/1000)<=u.reopenedSecond :
+    x.reopenVersion!==(u.reopenVersion||0);
+}
+
 export function beforeUnban(u,x,born) {
   if(x.sent>0 && x.sent<=u.unbannedSecond) return true;
   if(x.banVersion!==undefined) return x.banVersion!==(u.banVersion||0);

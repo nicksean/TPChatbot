@@ -1,6 +1,6 @@
 import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,albumOutcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
-import {setClosed,hasWriteRoom,beforeUnban,liftBan} from "./denials.js";
-import {staffBody,staffReport} from "./staff.js";
+import {setClosed,hasWriteRoom,beforeUnban,liftBan,crossedReopen} from "./denials.js";
+import {replyRefusal,staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
@@ -581,8 +581,9 @@ export class Engine extends Logic {
         return fail("invalid");
       return db.delivery(()=>{
         const u=db.user(x.uid);
-        if(!u || u.thread!==x.thread || u.epoch!==x.epoch || u.ban || u.closed ||
-           x.ids.some(mid=>mid<=(u.lastControl||0))) return this.cancel(row,x,"会话状态已改变");
+        if(!u || u.thread!==x.thread || u.epoch!==x.epoch) return this.cancelStaff(row,x,"changed");
+        const reason=replyRefusal(u,Math.min(...x.ids),x.sent,row.born);
+        if(reason) return this.cancelStaff(row,x,reason);
         db.sendAlbum(row.id,x,x.ids);
       });
     }
@@ -623,19 +624,26 @@ export class Engine extends Logic {
       db.delivery(()=>{
         // Check before completing the task, creating a quiz or routing an
         // album. Keep the original task number in the cancellation receipt.
-        if(x.type==="private" && !u.ban && beforeUnban(u,x,row.born))
+        if(x.type==="private" && !u.ban && !u.closed &&
+           (beforeUnban(u,x,row.born) || crossedReopen(u,x,row.born)))
           return this.cancel(row,x,"会话状态已变更",true);
         if(x.type==="private" && (u.ban || (x.group && u.closed) || (x.pacedEpoch && x.pacedEpoch!==u.epoch))) {
           if(!u.lastActive && !db.inheritedBan(u)) db.save(u);
           if(u.ban && this.env.LEGACY_MODE==="import") return db.finish(row);
           return this.cancel(row,x,x.group && u.ban?"已封禁（BAN）":x.group && u.closed?"对话已关闭":"会话状态已改变");
         }
-        if(x.type==="admin" && !x.cmd && !x.event && !this.canReply(u,x))
-          return this.cancel(row,x,"会话状态已改变");
-        if(x.type==="admin" && !x.cmd && !x.event && !x.group &&
-          db.promote(row,{type:"send",uid:u.uid,epoch:u.epoch,thread:u.thread,actor:x.uid,ids:[x.mid]})) {
-          // Persist the initial mapping when importing a legacy conversation.
-          if(!u.lastActive) db.save(u);
+        if(x.type==="admin" && !x.cmd && !x.event) {
+          const reason=replyRefusal(u,x.mid,x.sent,row.born);
+          if(reason) return this.cancelStaff(row,x,reason);
+          if(!x.group && db.promote(row,{type:"send",uid:u.uid,epoch:u.epoch,thread:u.thread,
+            actor:x.uid,ids:[x.mid],sent:x.sent||0})) {
+            // Persist the initial mapping when importing a legacy conversation.
+            if(!u.lastActive) db.save(u);
+            return;
+          }
+          db.finish(row);
+          this.route(u,x,x.uid);
+          db.save(u);
           return;
         }
         if(x.type==="admin") {
@@ -708,6 +716,12 @@ export class Engine extends Logic {
         db.sendAlbum(row.id,x,ids);
       });
       return;
+    }
+    // A promoted reply may have waited behind a control or Telegram 429.
+    // Reuse the loaded mapping and the minimum checked album timestamp.
+    if(x.type==="send" && x.actor && u && x.thread===u.thread && x.epoch===u.epoch) {
+      const reason=replyRefusal(u,x.ids?.[0],x.sent,row.born);
+      if(reason) return db.delivery(()=>this.cancelStaff(row,x,reason));
     }
     const plan=this.plan(x,u);
     if(!plan && x.type==="send") return db.delivery(()=>this.cancel(row,x,"会话已改变或验证过期"));
@@ -872,16 +886,18 @@ export class Engine extends Logic {
     }
     db.save(u);
   }
+  cancelStaff(row,x,kind) {
+    this.db.finish(row,"cancelled");
+    return staffReport(this.db,x,kind,row.id);
+  }
   cancel(row,x,cause,recheck=false) {
     const db=this.db;
     if(x.type==="quiz" || x.type==="create") {
       db.finish(row);
       return this.releaseClaim(x,cause);
     }
-    if(x.actor || x.type==="admin") {
-      db.finish(row,"cancelled");
-      return staffReport(db,x,cause==="服务暂停"?"paused":"changed",row.id);
-    }
+    if(x.actor || x.type==="admin")
+      return this.cancelStaff(row,x,cause==="服务暂停"?"paused":"changed");
     if(!(x.type==="send" || x.type==="flush" || (x.type==="private" && !x.start))) return db.finish(row);
     const ids=x.ids||[x.mid];
     db.finish(row,"cancelled");

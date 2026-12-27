@@ -230,8 +230,9 @@ export class Logic {
 
   // Group identifiers are local to a source chat. Grouped messages are forwarded
   // by ID via Telegram's native batch methods; never reconstruct a file payload.
-  route(u,{mid,group},actor=0,head) {
+  route(u,{mid,group,sent},actor=0,head) {
     const job={uid:u.uid,epoch:u.epoch,thread:u.thread,actor};
+    if(actor) job.sent=sent||0;
     const db=this.db;
     if(!group) {
       db.push({...job,type:"send",ids:[mid]});
@@ -268,7 +269,10 @@ export class Logic {
       return;
     }
     const buffered=db.album(album.task,u,k,actor,head);
-    if(!buffered.ids.includes(mid)) buffered.ids.push(mid);
+    if(!buffered.ids.includes(mid)) {
+      buffered.ids.push(mid);
+      if(actor) buffered.sent=Math.min(buffered.sent||0,sent||0);
+    }
     if(buffered.ids.length===MEDIA.items) {
       db.sendAlbum(album.task,buffered,buffered.ids);
       delete u.albums[k];
@@ -277,10 +281,6 @@ export class Logic {
     buffered.last=this.now();
     db.run("UPDATE tasks SET data=? WHERE id=?",JSON.stringify(buffered),album.task);
     return "appended";
-  }
-
-  canReply(u,x) {
-    return !u.ban && !u.closed && x.mid>(u.lastControl||0);
   }
 
   controlFamily(x) {
@@ -320,10 +320,6 @@ export class Logic {
       else delete u.nativeClosed;
       setClosed(u,x.event==="closed",at);
       expire(u);
-      return;
-    }
-    if(!x.cmd) {
-      if(this.canReply(u,x)) this.route(u,x,x.uid);
       return;
     }
     if(x.cmd==="/info") {
@@ -375,7 +371,10 @@ export class Logic {
     const now=this.now();
     // Only a confirmed /open establishes a new session. Native topic
     // events use setClosed directly and do not advance this fence.
-    if(confirmed && !x.closed) u.reopenedSecond=Math.floor(now/1000);
+    if(confirmed && !x.closed) {
+      u.reopenedSecond=Math.max(u.reopenedSecond||0,Math.floor(now/1000));
+      u.reopenVersion=(u.reopenVersion||0)+1;
+    }
     setClosed(u,!confirmed || x.closed,now);
     db.save(u);
     const action=x.closed?"关闭":"开启";

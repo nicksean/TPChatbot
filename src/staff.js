@@ -1,5 +1,15 @@
 import {apiCeiling} from "./feedback.js";
 
+// Message IDs order commands, not their completion. Once a restriction
+// was lifted, both the Telegram timestamp and admission must be later.
+// Undated pre-upgrade jobs cannot prove they belong to the new session.
+export function replyRefusal(u,mid,sent,born) {
+  if(u.ban || u.closed || mid<=(u.lastControl||0)) return "changed";
+  const cutoff=Math.max(u.reopenedSecond||0,u.unbannedSecond||0);
+  if(cutoff && !sent) return "undated";
+  if(cutoff && (sent<=cutoff || Math.floor(born/1000)<=cutoff)) return "session";
+}
+
 // Administrative reports contain references only. They never enqueue a
 // second copy of the original command or reply, even after a failed role check.
 export function staffReport(db,x,kind,task,delay=0) {
@@ -10,7 +20,7 @@ export function staffReport(db,x,kind,task,delay=0) {
   const ids=x.ids || (x.mid?[x.mid]:[]);
   let key;
   if(kind==="limit") m.staffLimited=(m.staffLimited||0)+1;
-  if(kind==="limit" || kind==="paused" || kind==="changed") {
+  if(kind==="limit" || kind==="paused" || kind==="changed" || kind==="session" || kind==="undated") {
     key="staffAlert:"+JSON.stringify([m.service?.generation||0,m.service?.epoch||0,actor,
       kind,x.thread,x.epoch,x.cb?"button":"message",x.group||x.key||x.k||"",x.cmd||""]);
     const pending=db.run("SELECT t.id,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due IS NOT NULL",key);
@@ -47,6 +57,8 @@ export function staffBody(x) {
     text:"【回复未发送】服务暂停期间不转发回复，请恢复后重发。"};
   const subject=x.applied?"服务状态待核对":x.cmd?"指令 "+x.cmd+" 未执行":x.album?"相册有项目未发送":"回复未发送";
   const cause=x.kind==="limit"?"操作过快":x.kind==="expired"?"任务已过期":
+    x.kind==="session"?"回复早于恢复或与恢复同秒，已取消":
+    x.kind==="undated"?"无法核实发送时间，已取消":
     x.kind==="paused"?"服务暂停，已取消":x.kind==="changed"?"会话状态变更，已取消":"管理员身份核验超时";
   const refs=x.ids.length?"。消息编号 "+x.ids.slice().sort((a,b)=>a-b).join("、"):"";
   return {chat_id:x.actor,protect_content:true,
