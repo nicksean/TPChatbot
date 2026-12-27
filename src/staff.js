@@ -51,6 +51,8 @@ export function staffReport(db,x,kind,task,delay=0) {
 export function staffBody(x) {
   if(x.kind==="superseded") return {chat_id:x.actor,protect_content:true,
     text:"【指令 "+x.cmd+" 未执行】已被后续操作取代。话题 "+x.thread+"，请用 /info 核对。"};
+  if(x.kind==="pausePrior") return {chat_id:x.actor,protect_content:true,
+    text:"【回复未发送】暂停前未完成接收，请核对后补发。"+(x.album?"相册只补发缺项。":"")};
   if(x.kind==="pauseLate") return {chat_id:x.actor,protect_content:true,
     text:"【回复未发送】发送时服务已暂停，请核对后补发。"};
   if(x.kind==="pauseFirst") return {chat_id:x.actor,protect_content:true,

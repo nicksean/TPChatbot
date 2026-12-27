@@ -472,6 +472,19 @@ export class Store {
           if(user?.cooldown>now || user?.closed || !c || c.until<=now ||
               c.token!==x.token || (c.mid && c.mid!==x.mid)) {
             const stale={denied:"stale"};
+            // Normalization hides the old challenge. Authenticate the exact
+            // stored button before consuming its one cancellation message.
+            const original=this.loaded.get(user);
+            if(original?.normalized && original.retired===undefined && !user.closed &&
+               !(user.cooldown>now) && m.api<apiCeiling(this.limits)) {
+              const old=JSON.parse(original.data);
+              if(old.challenge?.mid===x.mid && old.challenge.token===x.token && this.take("out",24,1000)) {
+                stale.explain=old.pending.length ? "验证已失效，暂存消息未转发，请重发。" : "验证已失效，请重新发送消息。";
+                m.api++;
+                this.save(user,true);
+                return stale;
+              }
+            }
             // A single bounded, inline callback hint per expired quiz.
             // Fabricated and already-consumed buttons receive no response.
             if(c?.mid===x.mid && c.token===x.token && c.until<=now && !user.closed &&
@@ -479,7 +492,7 @@ export class Store {
               this.take("out",24,1000)) {
               c.expiryNoticed=true;
               this.save(user);
-              m.api++;stale.explain=true;
+              m.api++;stale.explain="验证题已过期，请重新发消息。";
             }
             return stale;
           }
@@ -821,13 +834,13 @@ export class Store {
     return !!this.run("SELECT 1 FROM users WHERE thread=?",thread) ||
       (this.service.generation && !!this.run("SELECT 1 FROM retired_topics WHERE thread=?",thread));
   }
-  save(u) {
+  save(u,pauseExplained=false) {
     // Eviction is safe even on rollback. Never cache an authorization.
     this.waits.delete(u.uid);
     this.bans.delete(u.uid);
     this.cooldowns.delete(u.uid);
     const original=this.loaded.get(u), now=this.now();
-    if(original?.normalized && original.retired===undefined) {
+    if(!pauseExplained && original?.normalized && original.retired===undefined) {
       const pending=JSON.parse(original.data).pending;
       if(pending?.length) outcome(this,u.uid,"【未转发】服务暂停，暂存的 "+pending.length+" 项已取消。",pending[0].mid);
     }

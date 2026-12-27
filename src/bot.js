@@ -106,16 +106,17 @@ export class Engine extends Logic {
       result.headers.set("X-TP-Paused",first+"/"+end);
     return result;
   }
-  async pausedStaff(x,sig,period,late) {
+  async pausedStaff(x,sig,period,kind) {
     if(period.staffWarned?.includes(x.uid) || period.staffWarned?.length>=60) return response(200);
     const db=this.db;
     const {queued,service}=db.tx(m=>{
       const service=m.service;
-      const current=late ? pauseAt(service,x.sent,this.now()) : service;
+      const current=service.pausedAt===period.pausedAt ? service :
+        service.pauses?.find(p=>p.pausedAt===period.pausedAt);
       if(!current || current.pausedAt!==period.pausedAt) throw Error("pause changed");
       (current.staffWarned??=[]).push(x.uid);
       db.remember(x,sig);
-      return {queued:staffReport(db,x,late?"pauseLate":"pauseFirst"),service};
+      return {queued:staffReport(db,x,kind),service};
     },true);
     db.serviceCache=service;
     if(queued) {
@@ -247,8 +248,16 @@ export class Engine extends Logic {
         // Reconcile older cycles before the current pause. Never treat
         // an unconfirmed pre-pause submission as a completed rejection.
         const period=(active || old) && pauseAt(state,x.sent,now);
-        if(x.type==="admin" && (period || active))
-          return await this.pausedStaff(x,sig,period||state,!!period);
+        if(x.type==="admin") {
+          if(period) return await this.pausedStaff(x,sig,period,"pauseLate");
+          // Match the first interruption after the reply, including after
+          // another pause. A sibling must not spend a later cycle's alert.
+          if((active || old) && x.sent*1000>(state.restoredAt||0) && x.sent*1000<state.pausedAt) {
+            const prior=state.pauses?.find(p=>p.pausedAt>x.sent*1000);
+            if(prior || !active) return await this.pausedStaff(x,sig,prior||state,"pausePrior");
+          }
+          if(active) return await this.pausedStaff(x,sig,state,"pauseFirst");
+        }
         if(x.type==="private" && period && x.sent*1000>period.pausedAt) {
           x={...x,pausedReject:"late"};
         } else if(x.type==="private" && x.sent && (active || old) &&
@@ -328,7 +337,7 @@ export class Engine extends Logic {
         // Remember only committed automatic penalties. A miss always falls back to SQLite.
         if(muted && wait>0 && wait<=MAX_MUTE) cacheBlock(this.mutedUntil,x.uid,now+wait);
         const base=status.explain ? Response.json({method:"answerCallbackQuery",callback_query_id:x.cb,
-          text:"验证题已过期，请重新发消息。"}) : accepted(false);
+          text:status.explain}) : accepted(false);
         if(denied==="stale") base.headers.set("X-TP-Stale-Quiz","1");
         if(status.range?.trusted && status.range.end*1000>now)
           base.headers.set("X-TP-Window",status.range.from+"/"+status.range.end);
@@ -457,9 +466,20 @@ export class Engine extends Logic {
         db.finish(current,"capacity");
         this.releaseClaim(job);
       } else {
-        if(!db.defer(current,5000*2**current.tries)) this.releaseClaim(job);
+        if(!db.defer(current,5000*2**current.tries)) {
+          if(job.type==="private") this.stopRetry(current,job);
+          else this.releaseClaim(job);
+        }
       }
     });
+  }
+  stopRetry(row,x) {
+    // Only a still-local private job is known never to have reached Telegram.
+    // Its E212 terminal record and the outcome share the delivery transaction.
+    if(x.type!=="private") return this.releaseClaim(x,"重试已停止",row.id);
+    if(x.group) return albumOutcome(this.db,x.uid,x.group,"系统处理失败",row.id,[x.mid],true);
+    const text=x.start?"验证暂不可用，请稍后重试。":"【未转发】系统处理失败，请稍后重发。";
+    outcome(this.db,x.uid,text+"任务 "+row.id,x.mid);
   }
   async call(method,body,write,tier="admin",notification=false) {
     this.db.delivery(m=>{
@@ -488,7 +508,7 @@ export class Engine extends Logic {
       if(target) db.run("INSERT INTO rates VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=max(value,excluded.value),stamp=excluded.stamp",
         "retry:"+target,this.now()+seconds*1000,this.now());
       if(!db.defer(row,seconds*1000)) {
-        this.releaseClaim(x,"重试已停止",row.id);
+        this.stopRetry(row,x);
         if(identity) return staffReport(db,x,"identity",row.id,Math.max(15000,seconds*1000));
         if(x.type==="send") {
           const cause=!x.actor ? "【Telegram 限流】本次未转发。" : "";
@@ -602,15 +622,17 @@ export class Engine extends Logic {
           this.notify(this.group,"服务刚恢复，本条回复未转发，请稍后重发。",x.thread);
       });
     }
-    if(x.type==="admin" && x.cmd==="/unban" && x.inherited) {
+    if(x.type==="admin" && (x.recoveryUid || (x.cmd==="/unban" && x.inherited))) {
       return db.delivery(()=>{
         db.finish(row);
-        const u=db.service.generation && db.user(x.inherited);
-        if(!db.inheritedBan(u))
-          return this.notify(this.group,"未找到继承的封禁。当前话题请在话题内使用 /unban。");
-        liftBan(u,this.now());
-        db.save(u);
-        this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
+        // Pre-upgrade /unban jobs remain limited to inherited bans.
+        const u=db.user(x.recoveryUid||x.inherited);
+        if(x.cmd==="/unban" && db.service.generation && db.inheritedBan(u)) {
+          liftBan(u,this.now());
+          db.save(u);
+          return this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
+        }
+        this.restoreMissingTopic(u,x);
       });
     }
     if(x.type==="admin" && x.cmd==="/cleanup") return this.cleanup(row,x);
@@ -1020,12 +1042,20 @@ export class Engine extends Logic {
       if(probe?.missing) {
         const u=db.user(target.uid);
         if(u?.thread===target.thread) {
-          this.lost(u);
+          const locked=u.closed || u.ban;
+          this.lost(u,!locked);
+          if(locked) {
+            // Only an explicit missing-topic result may create this proof.
+            // Keep both restrictions and invalidate any late topic operation.
+            delete u.topicPending;
+            u.lostTopic={thread:target.thread,mid:x.mid,second:Math.floor(this.now()/1000)};
+            const cmds=[u.closed && "/open "+u.uid,u.ban && "/unban "+u.uid].filter(Boolean);
+            text="话题 "+target.thread+" 已失效，用户 "+u.uid+" 仍受限。请核对，等一秒后在 General 按需执行 "+cmds.join("、")+"。";
+          } else text="已重置 1 条失效映射，保留封禁记录。";
           db.save(u);
-          text="已重置 1 条失效映射，保留封禁记录。";
         }
       }
-      this.notify(this.group,text,x.thread||undefined);
+      this.notify(this.group,text,probe?.missing?undefined:x.thread||undefined);
     });
   }
 }

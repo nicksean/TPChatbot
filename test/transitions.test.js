@@ -1526,3 +1526,220 @@ test("a closed album refusal shares the exact second only, including after rollb
   h.restart();await h.cold(a);await h.cold(b);await h.tick(6200);
   assert.deepEqual(h.sent(),[12]);assert.equal(h.meta().pending,0);
 });
+
+for(const count of [3,4,6,7,8])for(const group of ["","pair"])
+  test("private read failure stops exactly once, never replays "+count+" "+group,async t=>{
+    const h=setup(t,false),load=h.bot.load.bind(h.bot);
+    let errors=0;
+    h.bot.load=async(uid,thread)=>{
+      if(uid===11 && errors++<count)throw Error("temporary read");
+      return load(uid,thread);
+    };
+    const msgs=group?[h.fresh(101,group),h.fresh(102,group)]:[h.fresh(101)];
+    for(const p of msgs)assert.equal(await h.send(p),200);
+    for(let i=0;i<5;i++)await h.tick(5500);
+    const c=h.db.user(11)?.challenge;
+    if(c)await h.send(h.answer(11,c));
+    await h.tick(6200);h.restart();
+    for(const p of msgs)await h.cold(p);
+    await h.tick(6200);
+    const failed=group?Math.max(0,count-6):Number(count>=4);
+    assert.deepEqual(h.sent(),msgs.slice(failed).map(p=>p.message.message_id));
+    const notes=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(notes.length,failed?1:0);
+    if(failed) {
+      assert.equal(notes[0].reply_parameters.message_id,101);
+      assert.match(notes[0].text,/未转发.*处理失败.*任务/);
+      if(group)assert.match(notes[0].text,/只补发缺项/);
+      if(failed===2)assert.match(notes[0].text,/101、102/);
+      if(failed===1)assert.doesNotMatch(notes[0].text,/102/);
+    }
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+function general(h,text,actor=33) {
+  const x=h.admin(0,text,actor);x.message.date=Math.floor(h.now()/1000);return x;
+}
+for(const mode of ["ban","close","both"])for(const reverse of [false,true])
+  test("recover only confirmed missing topic restrictions "+mode+" "+reverse,async t=>{
+    const h=setup(t);h.seed(12,82);
+    if(mode!=="ban")await h.send(h.admin(81,"/close"));
+    if(mode!=="close")await h.send(h.admin(81,"/ban"));
+    await h.tick(2000);
+    const old=h.fresh(100);
+    const delayed=general(h,mode==="ban"?"/unban 11":"/open 11");
+    h.override=m=>m==="sendChatAction"?{missing:true,issue:"E201",rejected:true}:undefined;
+    await h.send(general(h,"/cleanup"));
+    h.override=undefined;
+    const flags=()=>{const u=h.db.user(11);return [u.closed,u.ban,u.thread,u.verified];};
+    const before=[mode!=="ban",mode!=="close",null,0];
+    assert.deepEqual(flags(),before);
+    assert.equal(h.notes().filter(x=>/重新发送消息并验证/.test(x.text)).length,0);
+    assert.ok(h.notes(-100123).some(x=>/失效/.test(x.text)&&x.text.includes("11")));
+    const tie=general(h,mode==="ban"?"/unban 11":"/open 11");
+    await h.tick(2200);h.restart();await h.cold(delayed);await h.cold(tie);
+    h.roles.delete(44);
+    for(const cmd of ["/open 11","/unban 11"]){
+      await h.send(general(h,cmd,44));
+      await h.send(h.admin(82,cmd));
+      const via=general(h,cmd);via.message.forward_date=via.message.date;await h.send(via);
+    }
+    assert.deepEqual(flags(),before);
+    await h.tick(2500);
+    const actions=reverse?["/open","/unban"]:["/unban","/open"];
+    for(const cmd of actions) {
+      const was=flags(),p=general(h,cmd+" 11");
+      await h.cold(p);h.restart();await h.cold(p);
+      was[cmd==="/open"?0:1]=false;
+      assert.deepEqual(flags(),was);
+      if(was[0]||was[1]) {
+        await h.send(h.fresh(110));assert.equal(h.db.user(11).challenge,undefined);
+      }
+      await h.tick(2100);
+    }
+    assert.equal(h.count("reopenForumTopic"),0);
+    await h.cold(old);await h.tick(2400);
+    assert.equal(h.db.user(11).challenge,undefined);
+    await h.send(h.fresh(200));await h.tick(2400);
+    await h.send(h.answer(11,h.db.user(11).challenge));await h.tick(2100);
+    assert.deepEqual(h.sent(),[200]);assert.equal(h.db.user(11).thread,101);
+    await h.send(h.fresh(201,"",12));await h.tick(3000);
+    assert.deepEqual(h.sent(),[200,201]);assert.equal(h.meta().pending,0);
+  });
+
+for(const mode of ["linked","legacy","unknown","closed","stale"])
+  test("General cannot unlock unproven or linked restrictions "+mode,async t=>{
+    const h=setup(t);
+    await h.send(h.admin(81,"/close"));await h.send(h.admin(81,"/ban"));
+    if(mode==="legacy")h.db.tx(()=>{const u=h.db.user(11);u.thread=null;h.db.save(u);});
+    if(mode==="unknown"||mode==="closed"){
+      h.override=m=>m==="sendChatAction"?(mode==="unknown"?{unknown:true}:{issue:"E202",rejected:true}):undefined;
+      await h.send(general(h,"/cleanup"));
+    }
+    if(mode==="stale") {
+      h.override=m=>m==="sendChatAction"?{missing:true,issue:"E201"}:undefined;
+      await h.send(general(h,"/cleanup"));
+      h.db.tx(()=>{const u=h.db.user(11);u.thread=83;h.db.save(u);});
+    }
+    await h.tick(2000);
+    for(const c of ["/open 11","/unban 11"])await h.send(general(h,c));
+    const u=h.db.user(11);assert.ok(u.closed && u.ban);
+    assert.equal(h.count("reopenForumTopic"),0);
+  });
+
+for(const mode of ["late","retry","timer","revoked","accepted"])for(const group of ["","pair"])
+  test("pre-pause staff refusal checks prior receipt and role "+mode+" "+group,async t=>{
+    const h=setup(t);
+    const items=Array.from({length:group?2:1},()=>{
+      const x=h.admin(81,group?"":"reply",44,group);
+      x.message.date=Math.floor(h.now()/1000);
+      if(group)x.message.photo=[{}];return x;
+    });
+    if(mode==="retry"){
+      const get=h.env.BOT.get;
+      h.env.BOT.get=()=>({fetch:async()=>new Response(null,{status:503})});
+      for(const p of items)assert.equal(await h.send(p),503);
+      h.env.BOT.get=get;
+    }
+    if(mode==="accepted")for(const p of items)await h.send(p);
+    await h.tick(6800);await h.send(general(h,mode==="timer"?"/pause 1":"/pause"));
+    await h.tick(mode==="timer"?63000:2500);
+    if(mode!=="timer")await h.send(general(h,"/resume"));
+    await h.tick(2000);
+    if(mode==="revoked")h.roles.delete(44);
+    for(let i=0;i<2;i++){h.restart();for(const p of items)await h.cold(p);await h.tick(4200);}
+    assert.deepEqual(h.copied(),mode==="accepted"?items.map(p=>p.message.message_id):[]);
+    const notes=h.notes(44);
+    assert.equal(notes.length,["revoked","accepted"].includes(mode)?0:1);
+    if(notes.length){assert.match(notes[0].text,/回复未发送.*暂停前.*补发/);assert.ok(notes[0].protect_content);}
+    assert.equal(h.meta().pending,0);
+  });
+
+for(const timer of [false,true])test("old quiz after pause explains cancellation once "+timer,async t=>{
+  const h=setup(t,false);
+  await h.send(h.fresh(601));await h.tick(2000);
+  const c=h.db.user(11).challenge;
+  await h.send(general(h,timer?"/pause 1":"/pause"));
+  await h.tick(timer?64000:2200);if(!timer)await h.send(general(h,"/resume"));await h.tick(2100);
+  h.restart();
+  for(const bad of [{...c,token:"a".repeat(32)},{...c,mid:c.mid+1}]){
+    const invalid=await h.cold(h.answer(11,bad));assert.equal(await invalid.text(),"OK");
+  }
+  const before=h.meta(),reply=await h.cold(h.answer(11,c));
+  assert.match(reply.headers.get("content-type")||"",/json/);
+  const body=await reply.json();assert.equal(body.method,"answerCallbackQuery");
+  assert.match(body.text,/失效.*未转发.*重发/);assert.equal(h.meta().api,before.api+1);
+  assert.equal(h.meta().received,before.received);
+  h.restart();const again=await h.cold(h.answer(11,c));assert.equal(await again.text(),"OK");
+  assert.equal(h.db.user(11,true).pending.length,0);
+  await h.send(h.fresh(602));await h.tick(2000);
+  await h.send(h.answer(11,h.db.user(11).challenge));await h.tick(3200);
+  assert.deepEqual(h.sent(),[602]);
+  assert.equal(h.notes().filter(n=>n.reply_parameters?.message_id===601).length,0);
+});
+
+test("a pre-pause album cannot consume a later pause alert",async t=>{
+  const h=setup(t);
+  const pair=[staffReply(h,"group"),staffReply(h,"group")];
+  await h.tick(2200);await h.send(general(h,"/pause"));await h.tick(2000);
+  await h.send(general(h,"/resume"));await h.tick(2000);
+  await h.cold(pair[0]);await h.tick(2400);
+  assert.equal(h.notes(44).length,1);
+  h.restart();await h.send(general(h,"/pause"));await h.tick(2000);
+  await h.cold(pair[1]);await h.tick(2200);
+  assert.equal(h.notes(44).length,1);
+  await h.cold(staffReply(h));await h.tick(2100);
+  assert.equal(h.notes(44).length,2);
+  assert.match(h.notes(44)[1].text,/服务暂停期间/);
+  assert.deepEqual(h.copied(),[]);
+});
+
+test("a rollback at the last private attempt cannot lose or double the receipt",async t=>{
+  const h=setup(t,false),p=h.fresh(310);
+  h.bot.load=async()=>{throw Error("unavailable")};
+  await h.send(p);await h.tick(5500);await h.tick(5500);
+  const push=h.db.push.bind(h.db);let attempts=0;
+  h.db.push=(x,...args)=>{
+    if(x.type==="receipt"&&++attempts===1)throw Error("storage");
+    return push(x,...args);
+  };
+  await h.tick(5500);await h.tick(5500);
+  h.restart();await h.cold(p);await h.tick(6000);
+  assert.equal(attempts,2);assert.deepEqual(h.failures(),["exhausted"]);
+  assert.equal(h.notes().length,1);
+  assert.equal(h.notes()[0].reply_parameters.message_id,310);
+  assert.deepEqual(h.sent(),[]);assert.equal(h.meta().pending,0);
+});
+
+test("a paused quiz never spends the admin reserve or consumes a new quiz",async t=>{
+  const h=setup(t,false);
+  await h.send(h.fresh(701));const c=h.db.user(11).challenge;
+  await h.tick(2200);await h.send(general(h,"/pause"));await h.tick(2000);
+  await h.send(general(h,"/resume"));await h.tick(2100);
+  const before=h.meta().api;
+  h.db.tx(m=>{m.api=7560;});
+  const blocked=await h.cold(h.answer(11,c));
+  assert.equal(blocked.status,503);assert.equal(h.meta().api,7560);
+  assert.equal(h.db.user(11,true).pending.length,1);
+  h.db.tx(m=>{m.api=before;});h.restart();
+  await h.send(h.fresh(702));await h.tick(2000);
+  const newer=h.db.user(11).challenge;
+  assert.notEqual(newer.token,c.token);
+  assert.equal(await (await h.cold(h.answer(11,c))).text(),"OK");
+  await h.send(h.answer(11,newer));await h.tick(3200);
+  assert.deepEqual(h.sent(),[702]);
+  assert.equal(h.notes().filter(n=>n.reply_parameters?.message_id===701).length,1);
+});
+
+test("a failed cleanup write never authorizes recovery by user ID",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/ban"));await h.tick(1500);
+  const save=h.db.save.bind(h.db);
+  h.db.save=u=>{if(u.lostTopic)throw Error("rollback");return save(u);};
+  h.override=m=>m==="sendChatAction"?{missing:true,issue:"E201"}:undefined;
+  await h.send(general(h,"/cleanup"));await h.tick(2100);
+  await h.send(general(h,"/unban 11"));
+  const u=h.db.user(11);assert.ok(u.ban);assert.equal(u.thread,81);
+  assert.equal(u.lostTopic,undefined);
+  assert.ok(h.notes(-100123).every(m=>!m.text.includes("已失效")));
+});

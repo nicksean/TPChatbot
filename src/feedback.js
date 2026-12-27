@@ -145,14 +145,17 @@ export function outcome(db,uid,text,mid,cancelled) {
 
 // Behind a ready job each photo can have its own task. Only combine
 // compatible, unclaimed outcomes. Never edit a send in progress or a retry.
-export function albumOutcome(db,uid,group,cause,task,ids) {
+export function albumOutcome(db,uid,group,cause,task,ids,failed=false) {
   const key=db.albumNoticeKey({uid,group});
   const pending=db.run("SELECT t.id,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due IS NOT NULL",key);
-  const text=c=>"【相册有未转发项】"+cause+"，本批 "+c.count+" 项已取消。任务 "+c.tasks.join("、")+"。请核对整组，只补发缺项。";
+  const text=c=>"【相册有未转发项】"+cause+
+    (c.failed?"。消息编号 "+c.failed.join("、")+"。":"，本批 "+c.count+" 项已取消。")+
+    "任务 "+c.tasks.join("、")+"。请核对整组，只补发缺项。";
   if(pending) {
     const job=JSON.parse(pending.data), c=job.cancelled;
     if(job.type==="receipt" && job.kind==="outcome" && job.uid===uid &&
        c?.key===key && c.cause===cause && c.count+ids.length<=MEDIA.items) {
+      if(c.failed)c.failed.push(...ids);
       c.tasks.push(task);
       c.count+=ids.length;
       job.text=text(c);
@@ -160,7 +163,7 @@ export function albumOutcome(db,uid,group,cause,task,ids) {
       return;
     }
   }
-  const c={key,cause,tasks:[task],count:ids.length};
+  const c={key,cause,tasks:[task],count:ids.length,failed:failed?ids:undefined};
   const id=outcome(db,uid,text(c),Math.min(...ids),c);
   if(id) db.markAlbumNotice(key,id);
 }

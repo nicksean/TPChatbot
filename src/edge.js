@@ -111,10 +111,11 @@ function normalize(u, env, cache) {
     if(thread>1) return;
     return {type:"admin",uid,mid,sent,cmd,minutes:pause ? Number(pause[1]||0) : undefined};
   }
-  const unban=/^\/unban ([1-9]\d{0,15})$/.exec(text);
-  if(unban) {
-    if(thread>1 || !id(Number(unban[1]))) return;
-    return {type:"admin",uid,mid,sent,cmd:"/unban",inherited:Number(unban[1])};
+  const recoveryUser=/^\/(open|unban) ([1-9]\d{0,15})$/.exec(text);
+  if(recoveryUser) {
+    const recoveryUid=Number(recoveryUser[2]);
+    if(thread>1 || !id(recoveryUid) || group) return;
+    return {type:"admin",uid,mid,sent,cmd:"/"+recoveryUser[1],recoveryUid};
   }
   if (recovery) {
     if (thread > 1 || !id(Number(recovery[1]))) return;

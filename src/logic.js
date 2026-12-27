@@ -369,12 +369,9 @@ export class Logic {
     if(!this.currentTopic(u,x)) return;
     delete u.topicPending;
     const now=this.now();
-    // Only a confirmed /open establishes a new session. Native topic
+    // For a linked topic only a confirmed /open advances the session. Native topic
     // events use setClosed directly and do not advance this fence.
-    if(confirmed && !x.closed) {
-      u.reopenedSecond=Math.max(u.reopenedSecond||0,Math.floor(now/1000));
-      u.reopenVersion=(u.reopenVersion||0)+1;
-    }
+    if(confirmed && !x.closed) this.advanceSession(u,now);
     setClosed(u,!confirmed || x.closed,now);
     db.save(u);
     const action=x.closed?"关闭":"开启";
@@ -384,6 +381,34 @@ export class Logic {
       "Telegram 未确认"+action+"，本地转发保持关闭。请核对话题状态与权限。");
     db.push({type:"notice",chat:this.group,text,topicUid:x.uid,topicId:x.thread,epoch:u.epoch,
       topicMid:x.mid,closed:u.closed});
+  }
+
+  advanceSession(u,now) {
+    u.reopenedSecond=Math.max(u.reopenedSecond||0,Math.floor(now/1000));
+    u.reopenVersion=(u.reopenVersion||0)+1;
+  }
+
+  restoreMissingTopic(u,x) {
+    const proof=u?.lostTopic, opening=x.cmd==="/open";
+    if(!proof || u.thread || u.uid!==x.recoveryUid || u.creating || u.topicPending ||
+       !(proof.thread>1 && proof.mid>0 && proof.second>0) ||
+       !(x.mid>proof.mid && x.sent>proof.second) || this.superseded(u,x) ||
+       !(opening?u.closed:x.cmd==="/unban" && u.ban))
+      return this.notify(this.group,"未执行。请核对失效话题记录和用户 ID，正常话题请在原话题操作。");
+    const now=this.now();
+    // No Telegram topic remains to reopen. Never reuse its ID or trust.
+    expire(u);
+    u.verified=0;
+    u.lastControl=Math.max(u.lastControl||0,x.mid);
+    if(opening) {
+      this.advanceSession(u,now);
+      setClosed(u,false,now);
+      delete u.nativeClosed;
+    } else liftBan(u,now);
+    if(!u.closed && !u.ban) delete u.lostTopic;
+    this.db.save(u);
+    const state=u.ban?"仍处于封禁。":u.closed?"会话仍关闭。":"用户须重新发消息并验证，旧消息不补发。";
+    this.notify(this.group,"用户 "+u.uid+(opening?" 已解除关闭。":" 已解封。")+state);
   }
 
   lost(u,notify=true) {
