@@ -8,6 +8,7 @@ export const MEDIA=Object.freeze({
 });
 export const isMedia=x=>x.type==="private" && !!(x.media || x.group);
 export const blockKey=(x,scope)=>scope==="all" ? "media" :
+  scope==="second" ? "albumSecond:"+x.uid+":"+x.group+":"+(x.sent||0) :
   scope==="user" ? "media:"+x.uid : scope==="group" ?
     "album:"+x.uid+":"+x.group : "item:"+x.uid+":"+x.mid;
 
@@ -16,7 +17,9 @@ export function cacheBlock(map,key,until) {
   if(map.size>=512 && !map.has(key)) map.delete(map.keys().next().value);
   map.set(key,until);
 }
-const albumScopes=["all","user","group"], singleScopes=["all","user","item"];
+// A session refusal only applies to siblings in the same Telegram second.
+// The independent anti-flood limits still cover the entire group.
+const albumScopes=["all","user","group","second"], singleScopes=["all","user","item"];
 export function mediaBlock(map,x,now) {
   if(!map.size || !isMedia(x)) return;
   for(const scope of x.group?albumScopes:singleScopes) {

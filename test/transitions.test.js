@@ -1456,3 +1456,73 @@ test("legacy admission time backs up missing dates, failed and no-op opens do no
   assert.equal(h.db.user(11).reopenVersion,1);assert.deepEqual(h.sent(),[76]);
   assert.equal(h.meta().pending,0);
 });
+
+// A group can contain both a late refusal and a valid continuation. Even
+// the Worker which saw the refusal must recheck the later Telegram second.
+for(const gate of ["ban","close","pause"])for(const order of ["early","late","newFirst","interleaved","prior"])
+  for(const cold of [false,true])test("private album across recovery: "+[gate,order,cold].join(" "),async t=>{
+    const h=setup(t);h.seed(12,82);
+    const send=async p=>{
+      if(cold) {
+        h.restart();
+        assert.equal((await h.cold(p)).status,200);
+      } else assert.equal(await h.send(p),200);
+    };
+    const before=h.fresh(100,"same"),thread=gate==="pause"?0:81;
+    await h.tick(2100);await h.cold(h.admin(thread,"/"+gate));await h.tick(1200);
+    const a=h.fresh(101,"same"),b=h.fresh(102,"same");
+    if(order==="early")await send(a);
+    await h.tick(1300);
+    await h.cold(h.admin(thread,"/"+({ban:"unban",close:"open",pause:"resume"})[gate]));
+    if(gate==="ban")await h.cold(h.admin(thread,"/trust"));
+    await h.tick(1200);
+    const c=h.fresh(104,"same"),d=h.fresh(105,"same");
+    const items=order==="prior"?[before,c,d]:order==="newFirst"?[d,c,a,b]:
+      order==="interleaved"?[d,a,c,b]:[a,b,c,d];
+    for(const p of items)await send(p);
+    await h.tick(6200);h.restart();
+    for(const p of items)await h.cold(p);
+    await send(h.fresh(106,"same",12));await h.tick(6200);
+    assert.deepEqual(h.sent(),[104,105,106]);
+    assert.equal(h.count("forwardMessages"),1);
+    assert.equal(h.meta().media,3);assert.equal(h.meta().mediaGroups,2);
+    const reports=h.notes().filter(m=>m.reply_parameters);
+    assert.ok(reports.length<=1);
+    for(const m of reports)assert.ok(m.reply_parameters.message_id<104);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+test("a session rejection cannot weaken a subsequent hard album limit",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/close"));await h.tick(2100);
+  const old=h.fresh(1,"same");await h.tick(1800);
+  await h.send(h.admin(81,"/open"));await h.tick(2100);
+  await h.send(old);
+  const key="reject:11:same";
+  const marker=()=>h.db.run("SELECT value FROM rates WHERE id=?",key).value;
+  assert.equal(marker(),-old.message.date);
+  for(let i=2;i<=11;i++)await h.send(h.fresh(i,"same"));
+  await h.tick(3000);await h.send(h.fresh(12,"same"));
+  assert.equal(marker(),1);h.restart();
+  await h.tick(34000);await h.cold(h.fresh(13,"same"));await h.tick(4500);
+  assert.deepEqual(h.sent(),Array.from({length:10},(_,i)=>i+2));
+  assert.equal(h.meta().media,10);assert.equal(h.meta().pending,0);
+});
+
+test("a closed album refusal shares the exact second only, including after rollback",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/close"));await h.tick(1300);
+  const a=h.fresh(10,"same"),b=h.fresh(11,"same");
+  const remember=h.db.remember.bind(h.db);
+  h.db.remember=()=>{throw Error("no commit")};
+  assert.equal(await h.send(a),503);
+  h.db.remember=remember;
+  assert.equal(await h.send(a),200);
+  const calls=h.stubCalls;
+  assert.equal(await h.send(b),200);
+  assert.equal(h.stubCalls,calls);
+  await h.tick(1600);await h.cold(h.admin(81,"/open"));await h.tick(1200);
+  await h.send(h.fresh(12,"same"));await h.tick(4500);
+  h.restart();await h.cold(a);await h.cold(b);await h.tick(6200);
+  assert.deepEqual(h.sent(),[12]);assert.equal(h.meta().pending,0);
+});

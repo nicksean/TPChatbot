@@ -365,6 +365,10 @@ export class Store {
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
+    // Keep one indexed marker per album. Positive values (including legacy
+    // 1) block the whole group. A session refusal records only its send second.
+    const refusedSecond=-(x.sent||0);
+    let priorSecond=false;
     const pauseKey=x.pausedReject && groupKey ? this.albumNoticeKey(x) : "";
     const historical=(reason,from,end,initial)=>historyNotice(this,x,reason,from,end,LIMITS.writes*LIMITS.ingress,initial);
     const deny=(kind,detail,history,transition=false)=>{
@@ -404,12 +408,15 @@ export class Store {
       this.remember(x,sig);
       const noticeKey=pauseKey || (groupKey && this.albumNoticeKey(x));
       const album=noticeKey && (transition || kind==="pause" || (kind==="late" && x.pausedReject==="late"));
-      if(groupKey && !album) {
-        this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
-        if(!scope && !muted) blocked("group",MEDIA.period);
-      }
       const related=album || kind==="closed" || kind==="banned" || kind==="late" || kind==="boundary";
-      const notified=!!(noticeKey && related && (this.albumNotified(noticeKey) ||
+      if(groupKey && !album) {
+        // Never downgrade an actual media limit. A later limit may replace
+        // an earlier per-second refusal without allocating another row.
+        if(!priorSecond || !related)
+          this.run("INSERT OR REPLACE INTO rates VALUES(?,?,?)",groupKey,related?refusedSecond:1,this.now());
+        if(!scope && !muted) blocked(related?"second":"group",MEDIA.period);
+      }
+      const notified=!!(noticeKey && related && (priorSecond || this.albumNotified(noticeKey) ||
         (pauseKey && album && this.pendingPauseAlbum(x,
           this.loaded.get(user)?.normalized ? this.user(x.uid,true) : user,pausedFlood))));
       const queued=!notified && rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
@@ -434,8 +441,17 @@ export class Store {
       if(x.type==="private" || x.type==="answer") {
         try { user=this.user(x.uid); }
         catch(e) { if(!(e instanceof InvalidUser)) throw e; user=null; }
-        if(groupKey && this.run("SELECT 1 FROM rates WHERE id=?",groupKey)) {
-          blocked("group",MEDIA.period);return "limited";
+        if(groupKey) {
+          const marker=this.run("SELECT value FROM rates WHERE id=?",groupKey);
+          if(marker) {
+            if(marker.value>0 || marker.value===refusedSecond) {
+              blocked(marker.value>0?"group":"second",MEDIA.period);
+              return "limited";
+            }
+            // Only the reminder is shared. Evaluate this item against the
+            // current session, deduplication, rate and media budgets.
+            priorSecond=true;
+          }
         }
         // Check a committed warning window before a later unban or pause
         // can reclassify its retries. Never infer an album-wide decision.

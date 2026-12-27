@@ -219,7 +219,7 @@ export class Engine extends Logic {
         const ban=this.db.bans.get(x.uid);
         if(ban?.until>now && (!x.sent || (ban.from>0 && x.sent*1000>=ban.from && x.sent*1000<now))) {
           this.db.noteReject(x);
-          return banHint(x.group ? blockedMedia({scope:"group",ms:MEDIA.period}) : response(200),ban.from);
+          return banHint(x.group ? blockedMedia({scope:"second",ms:MEDIA.period}) : response(200),ban.from);
         }
         if(x.type==="private" && this.db.cooldowns.get(x.uid)>now) {
           this.db.noteReject(x);
@@ -310,13 +310,12 @@ export class Engine extends Logic {
         const banned=denied==="banned" || status.banFrom>0;
         if(banned) {
           if(x.type==="private") cacheBlock(this.db.bans,x.uid,{from:status.banFrom,until:now+60000});
-          // This immutable album can outlive the short, revocable ban hint.
-          if(x.group) media={scope:"group",ms:MEDIA.period};
+          if(x.group) media={scope:"second",ms:MEDIA.period};
         }
-        // A closed gate decided this immutable group. Keep the hint scoped
-        // to this sender and group, never to future groups or ordinary text.
+        // A later item can be sent after a confirmed reopen, even for
+        // the same group and a Worker which never saw the control.
         if(denied==="held" && status.range?.groups && x.group)
-          media={scope:"group",ms:MEDIA.period};
+          media={scope:status.range.kind==="closed"?"second":"group",ms:MEDIA.period};
         if(denied==="cooldown") cacheBlock(this.db.cooldowns,x.uid,now+status.wait);
         if(status.queued==="merged") {
           // Same durable row and due time. Never advance an existing retry.

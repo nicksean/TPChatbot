@@ -301,7 +301,7 @@ export async function webhook(request, env, ctx) {
       if(isMedia(item)) {
         const scope=result.headers.get("X-Media-Block"),ms=Number(result.headers.get("X-Media-Wait"));
         const daily=scope==="all" || scope==="user";
-        if((daily || scope===(item.group?"group":"item")) &&
+        if((daily || scope===(item.group?"group":"item") || (item.group && scope==="second")) &&
            ms>0 && ms<=(daily?86400000:MEDIA.period) && now+ms>Date.now())
           cacheBlock(cache.buckets,blockKey(item,scope),now+ms);
       }
