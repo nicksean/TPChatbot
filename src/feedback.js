@@ -131,7 +131,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit,historyLast) 
 
 export function banNotice(db,u) {
   if((db.meter.pending||0)>=318 || !db.take("ack:control:"+u.uid,1,60000)) return;
-  db.push({type:"receipt",uid:u.uid,kind:"ban",
+  db.push({type:"receipt",uid:u.uid,kind:"ban",banVersion:u.banVersion||0,
     text:"【封禁（BAN）】管理员已封禁你。封禁期间不接收、不暂存消息。解封后不会自动发送。"});
 }
 

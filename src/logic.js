@@ -178,7 +178,7 @@ export class Logic {
 
   answer(u,x) {
     const c=u.challenge;
-    let changed=false, text="验证无效或已过期，请重发消息。";
+    let changed=false, success, text="验证无效或已过期，请重发消息。";
     if(!u.ban && !u.closed && c && c.token===x.token && c.mid===x.mid && c.until>this.now()) {
       changed=true;
       if(x.choice===c.correct) {
@@ -189,7 +189,8 @@ export class Logic {
         if(u.cooldown) endRestriction(u,u.cooledAt,u.cooldown,"cooldown",this.now());
         delete u.cooldown;
         delete u.challenge;
-        this.db.push({type:"answered",uid:u.uid,mid:x.mid});
+        success={epoch:u.epoch,verifiedUntil:u.verified};
+        this.db.push({type:"answered",uid:u.uid,mid:x.mid,...success});
       } else if(++c.fail>=3) {
         u.strikes=Math.min(4,(u.strikes||0)+1);
         const minutes=[5,15,30,60][u.strikes-1];
@@ -201,8 +202,8 @@ export class Logic {
         u.cooldown=u.cooledAt+minutes*60000;
       } else text="答案错误，请重试。";
     }
-    if(!u.ban && (changed || !(u.cooldown>this.now()))) this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text});
-    if(text==="验证通过") this.release(u);
+    if(!u.ban && (changed || !(u.cooldown>this.now()))) this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text,...success});
+    if(success) this.release(u);
     return changed;
   }
 
@@ -384,10 +385,13 @@ export class Logic {
       if(!u || u.thread!==x.thread || u.controlOrder?.verify!==x.verifyMid || u.ban!==x.ban) return false;
       return x.verifyCmd==="/trust" ? u.ban || u.verified==="trusted" : !trusted(u,this.now());
     }
+    if(x.cleanupUid) return this.cleanupAdvice(x,x.cleanupUid,x.proof?.thread);
     // Pre-upgrade jobs have only the original text. Recognize exact templates
     // and check the linked record before sending any assertion about it.
     if(!x.thread) {
       if(x.topicUid || !x.text?.startsWith("话题 ")) return true;
+      const lost=/^话题 ([1-9]\d*) 已失效，用户 ([1-9]\d*) 仍受限。请核对，等一秒后在 General 按需执行 (?:\/open \2(?:、\/unban \2)?|\/unban \2)。$/.exec(x.text);
+      if(lost) return this.cleanupAdvice(x,Number(lost[2]),Number(lost[1]));
       const open=/^话题 ([1-9]\d*) · 本地会话已开启，未重复操作。$/.exec(x.text);
       return !open || this.db.byThread(Number(open[1]))?.closed===false;
     }
@@ -408,6 +412,18 @@ export class Logic {
     if(!u || u.thread!==x.thread) return false;
     x.text="UID "+u.uid+" · 话题 "+u.thread+(u.ban?" · 已封禁":"")+(u.closed?" · 已关闭":"")+
       (u.verified==="trusted"?" · 永久信任":trusted(u,this.now())?" · 已验证":" · 未验证");
+    return true;
+  }
+
+  // The loss record survives a partial recovery, unlike the user epoch.
+  // Render only the restrictions still attached to that same loss event.
+  cleanupAdvice(x,uid,thread) {
+    const u=this.db.user(uid), proof=u?.lostTopic;
+    if(!proof || !(thread>1) || u.thread || u.creating || u.topicPending || proof.thread!==thread ||
+       (x.proof && (proof.mid!==x.proof.mid || proof.second!==x.proof.second))) return false;
+    const cmds=[u.closed && "/open "+uid,u.ban && "/unban "+uid].filter(Boolean);
+    if(!cmds.length) return false;
+    x.text="话题 "+thread+" 已失效，用户 "+uid+" 仍受限。请核对，等一秒后在 General 按需执行 "+cmds.join("、")+"。";
     return true;
   }
 

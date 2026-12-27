@@ -563,8 +563,12 @@ export class Engine extends Logic {
     if(x.type==="receipt") {
       if(x.kind==="ban" || x.kind==="banned") {
         const current=db.user(x.uid);
-        if(!current?.ban) {
-          if(x.kind==="ban") return db.delivery(()=>db.finish(row));
+        if(x.kind==="ban") {
+          // An actual unban advances the version. Old jobs only have their
+          // original enqueue time. A quoted refusal is a separate outcome.
+          if(!current?.ban || (x.banVersion===undefined ? !(current.bannedAt<=row.born) :
+             x.banVersion!==(current.banVersion||0))) return db.delivery(()=>db.finish(row));
+        } else if(!current?.ban) {
           x.text="【封禁（BAN）】封禁期间未转发。现已解封，不会自动补发。";
         }
       }
@@ -754,6 +758,12 @@ export class Engine extends Logic {
     let u=uid>0 ? db.user(uid) : undefined;
     if(uid>0 && ["quiz","notice","answerNotice","answered"].includes(x.type)) {
       if(x.type==="notice" && !this.currentStart(x,u)) return db.delivery(()=>db.finish(row));
+      // A newer verification, even in the same topic, cannot validate an
+      // earlier quiz. Unversioned success jobs cannot establish ownership.
+      if((x.type==="answered" || (x.type==="answerNotice" && (x.verifiedUntil!==undefined || x.text==="验证通过"))) &&
+         (!u || u.closed || u.ban || u.epoch!==x.epoch ||
+          u.verified!==x.verifiedUntil || !(x.verifiedUntil>this.now())))
+        return db.delivery(()=>db.finish(row));
       const until=u?.ban?0:db.flood(uid)?.until;
       if(u?.ban || until>this.now()) {
         // A quiz rejected with 429 was never sent. Keep its original expiry
@@ -1107,10 +1117,10 @@ export class Engine extends Logic {
             // Keep both restrictions and invalidate any late topic operation.
             delete u.topicPending;
             u.lostTopic={thread:target.thread,mid:x.mid,second:Math.floor(this.now()/1000)};
-            const cmds=[u.closed && "/open "+u.uid,u.ban && "/unban "+u.uid].filter(Boolean);
-            text="话题 "+target.thread+" 已失效，用户 "+u.uid+" 仍受限。请核对，等一秒后在 General 按需执行 "+cmds.join("、")+"。";
-          } else text="已重置 1 条失效映射，保留封禁记录。";
+          }
           db.save(u);
+          if(locked) return db.push({type:"notice",chat:this.group,cleanupUid:u.uid,proof:u.lostTopic});
+          text="已重置 1 条失效映射，保留封禁记录。";
         }
       }
       this.notify(this.group,text,probe?.missing?undefined:x.thread||undefined);

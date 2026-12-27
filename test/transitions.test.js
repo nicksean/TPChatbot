@@ -2168,3 +2168,99 @@ test("status retry checks legacy templates and keeps independent outcomes",async
   assert.deepEqual(h.notes().map(n=>n.text),["未能确认投递，任务 202"]);
   assert.ok(h.notes(-100123).every(n=>!/(已开启|永久信任|状态未变)/.test(n.text)));
 });
+
+// A retry belongs to the original restriction or verification, even after restart.
+for(const release of ["none","open","unban","both","replaced"]) test("notice cycle: lost topic "+release,async t=>{
+  const h=setup(t),sent=[];
+  await h.send(h.admin(81,"/ban"));await h.send(h.admin(81,"/close"));await h.tick(1500);
+  let first=true;
+  h.override=(method,b)=>{
+    if(method==="sendChatAction")return {missing:true,issue:"E201",rejected:true};
+    if(method==="sendMessage" && b.text.includes("仍受限")){
+      if(first){first=false;return {retry:9};}
+      sent.push(b.text);
+    }
+  };
+  await h.send(general(h,"/cleanup"));assert.equal(first,false);await h.tick(1500);
+  if(release==="open" || release==="both")await h.send(general(h,"/open 11"));
+  if(release==="unban" || release==="both")await h.send(general(h,"/unban 11"));
+  if(release==="replaced")h.db.tx(()=>{const u=h.db.user(11);u.lostTopic.mid++;h.db.save(u);});
+  await finishStatus(h);
+  const u=h.db.user(11);
+  assert.equal(sent.length,Number(release!=="both" && release!=="replaced"));
+  if(sent.length){
+    assert.equal(sent[0].includes("/open 11"),u.closed);
+    assert.equal(sent[0].includes("/unban 11"),u.ban);
+  }
+  assert.equal(h.count("sendChatAction"),1);
+  assert.equal(u.thread,null);
+});
+
+for(const method of ["editMessageText","answerCallbackQuery"])
+  for(const change of ["reset","cycle","newQuiz","same","expiry"])
+    test("notice cycle: verification "+method+" "+change,async t=>{
+      const h=setup(t),sent=[];
+      h.env.VERIFIED_DAYS="7";
+      await h.send(h.admin(81,"/reset"));await h.send(h.pm(11,101,"","/start"));
+      const c=h.db.user(11).challenge;
+      let first=true;
+      h.override=(m,b)=>{
+        if(m!==method)return;
+        if(first){first=false;return {retry:9};}
+        sent.push(m==="editMessageText"?b.message_id:b.callback_query_id);
+      };
+      const answer=h.answer(11,c);
+      await h.send(answer);assert.equal(first,false);
+      assert.equal(h.db.user(11).verified,h.now()+7*86400000);
+      await h.tick(1300);
+      if(change==="cycle"){
+        await h.send(h.admin(81,"/close"));await h.tick(1200);await h.send(h.admin(81,"/open"));
+      }else if(change==="expiry"){
+        h.db.tx(()=>{const u=h.db.user(11);u.verified=h.now()+86400000;h.db.save(u);});
+      }else if(change!=="same")await h.send(h.admin(81,"/reset"));
+      if(change==="newQuiz"){
+        await h.send(h.pm(11,102,"","/start"));await h.tick(10000);
+        const next=h.db.user(11).challenge;
+        assert.ok(next?.mid);await h.send(h.answer(11,next));
+      }
+      await finishStatus(h);
+      assert.equal(sent.includes(method==="editMessageText"?c.mid:answer.callback_query.id),change==="same");
+      assert.equal(sent.length,Number(change==="same" || change==="newQuiz"));
+      assert.deepEqual(h.sent(),[]);
+    });
+
+for(const change of ["repeat","reban","lift","legacy"])test("notice cycle: active ban "+change,async t=>{
+  const h=setup(t),sent=[];
+  let first=true;
+  h.override=(m,b)=>{
+    if(m!=="sendMessage" || b.chat_id!==11)return;
+    if(first){first=false;return {retry:90};}
+    sent.push(b);
+  };
+  await h.send(h.admin(81,"/ban"));assert.equal(first,false);
+  if(change==="legacy")h.db.tx(()=>h.db.run("UPDATE tasks SET data=json_remove(data,'$.banVersion') WHERE due IS NOT NULL"));
+  await h.tick(1500);await h.send(h.admin(81,change==="repeat"?"/ban":"/unban"));
+  await h.tick(62000);
+  if(change==="reban" || change==="legacy")await h.send(h.admin(81,"/ban"));
+  h.restart();await h.tick(27000);await h.tick(2200);
+  assert.equal(sent.filter(b=>b.text.includes("管理员已封禁你")).length,Number(change!=="lift"));
+  if(change!=="lift"){
+    await h.send(h.fresh(100));await h.tick(2000);
+    assert.equal(sent.filter(b=>b.reply_parameters?.message_id===100 && b.text.includes("未转发")).length,1);
+  }
+  assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("notice cycle: legacy recovery and quiz notices cannot override current state",async t=>{
+  const h=setup(t);
+  h.db.tx(()=>{
+    h.db.push({type:"notice",chat:-100123,text:"话题 81 已失效，用户 11 仍受限。请核对，等一秒后在 General 按需执行 /open 11。"},5000);
+    h.db.push({type:"answered",uid:11,mid:40},5000);
+    h.db.push({type:"answerNotice",uid:11,cb:"1",text:"验证通过"},5000);
+    h.db.push({type:"receipt",uid:11,kind:"outcome",text:"未能确认投递，任务 202"},5000);
+  });
+  await finishStatus(h);
+  assert.deepEqual(h.notes(-100123),[]);
+  assert.equal(h.count("editMessageText"),0);assert.equal(h.count("answerCallbackQuery"),0);
+  assert.deepEqual(h.notes().map(n=>n.text),["未能确认投递，任务 202"]);
+});
