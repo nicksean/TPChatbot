@@ -1,7 +1,7 @@
 import {quote,outcome,rejection,closedText,pastClosed} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
-import {setClosed,duringClosure,previousSession,endRestriction} from "./denials.js";
+import {setClosed,duringClosure,previousSession,endRestriction,beforeUnban,liftBan} from "./denials.js";
 import {MEDIA} from "./media.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
@@ -118,7 +118,7 @@ export class Logic {
       return;
     }
     // Recheck after the queue wakes, including old jobs without pacedEpoch.
-    if(previousSession(u,x.sent) || (x.sent && x.sent===u.unbannedSecond)) {
+    if(previousSession(u,x.sent) || beforeUnban(u,x)) {
       rejection(db,x,"boundary",0,undefined,undefined,"【未转发】会话状态已变更，请核对后重发。");
       return;
     }
@@ -164,7 +164,9 @@ export class Logic {
         } else if(db.take("full:"+u.uid,1,60000)) this.notify(u.uid,"待发消息已满，本条未转发，请稍后重发。",undefined,x.mid);
         return;
       }
-      u.pending.push({mid:x.mid,group:x.group});
+      const item={mid:x.mid,group:x.group};
+      if(u.unbannedSecond) item.banVersion=u.banVersion||0;
+      u.pending.push(item);
     }
     if(!verified) return;
     if(x.start) this.notify(u.uid,"验证有效，可以发送消息。");
@@ -203,6 +205,18 @@ export class Logic {
 
   release(u) {
     if(!u.pending.length || u.closed || u.ban || !trusted(u,this.now())) return;
+    // A previous build could leave pre-ban IDs in an unanswered quiz.
+    // Only accounts with a recorded unban need this bounded release check.
+    if(u.unbannedSecond) {
+      const version=u.banVersion||0;
+      const stale=u.pending.filter(item=>item.banVersion!==version);
+      if(stale.length) {
+        u.pending=u.pending.filter(item=>item.banVersion===version);
+        outcome(this.db,u.uid,"【未转发】无法确认旧消息所属会话，请核对后补发。编号 "+
+          stale.map(item=>item.mid).join("、"),stale[0].mid);
+        if(!u.pending.length) return;
+      }
+    }
     if(!u.thread) {
       if(!u.creating) {
         u.creating=token();
@@ -331,12 +345,7 @@ export class Logic {
       endRestriction(u,u.cooledAt,Math.min(this.now(),u.cooldown),"cooldown",this.now());
     switch(x.cmd) {
       case "/ban": u.ban=true; u.bannedAt=this.now(); u.verified=0; break;
-      case "/unban": {
-        const now=this.now();
-        endRestriction(u,u.bannedAt,now,"ban",now);
-        u.unbannedSecond=Math.floor(now/1000);
-        u.ban=false;break;
-      }
+      case "/unban": liftBan(u,this.now()); break;
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
         if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);

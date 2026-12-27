@@ -1199,3 +1199,122 @@ test("native topic events alone do not create an administrative session boundary
   h.restart();await h.tick(2000);await h.cold(p);await h.tick(3000);
   assert.deepEqual(h.sent(),[1]);
 });
+
+// Hold Telegram role verification without stopping the real admission path.
+async function holdRole(h,cmd) {
+  const started=Promise.withResolvers(), role=Promise.withResolvers();
+  h.override=method=>{
+    if(method==="getChatMember") {
+      h.override=undefined;
+      started.resolve();
+      return role.promise;
+    }
+  };
+  assert.equal(await h.request(h.admin(cmd==="/ban"?81:0,cmd)),200);
+  await started.promise;
+  return ()=>role.resolve({ok:true,result:{user:{id:33},status:"administrator"}});
+}
+
+for(const trust of [false,true])for(const album of [false,true])
+  test("ban and release ahead of queued private content: trust="+trust+" album="+album,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const old=album?[h.fresh(101,"a"),h.fresh(102,"a")]:[h.fresh(101)];
+    h.advance(2200);
+    const release=await holdRole(h,"/ban");
+    h.advance(1200);
+    await h.request(h.admin(81,"/unban"));
+    if(trust) await h.request(h.admin(81,"/trust"));
+    h.advance(200);
+    for(const p of old) assert.equal(await h.request(p),200);
+    assert.equal(h.meta().pending,old.length+(trust?3:2));
+    release();await h.tick(200);await h.tick(7000);h.restart();
+    const u=h.db.user(11);
+    assert.equal(u.ban,false);assert.equal(u.banVersion,1);
+    assert.equal(u.challenge,undefined);assert.deepEqual(u.pending,[]);
+    assert.deepEqual(h.sent(),[]);
+    for(const p of old)await h.cold(p);
+    const receipts=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(receipts.length,1);
+    assert.match(receipts[0].text,/未转发.*会话状态已变更.*任务/);
+    if(album)assert.match(receipts[0].text,/2 项已取消.*任务 \d+、\d+.*只补发缺项/);
+    await h.cold(h.fresh(105));await h.tick(2000);
+    if(!trust)await h.send(h.answer(11,h.db.user(11).challenge));
+    await h.tick(4000);await h.cold(h.fresh(120,"",12));await h.tick(6000);
+    assert.deepEqual(h.sent(),[105,120]);assert.equal(h.meta().pending,0);
+    assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+for(const date of ["absent","ahead","normal"])
+  test("delayed private load retry cannot outlive an unban: "+date,async t=>{
+    const h=setup(t),release=await holdRole(h,"/status");
+    const p=h.fresh(20);
+    if(date==="absent")delete p.message.date;
+    if(date==="ahead")p.message.date+=4;
+    const load=h.bot.load.bind(h.bot);
+    h.bot.load=async(uid,thread)=>{
+      if(uid===11){h.bot.load=load;throw Error("temporary read failure");}
+      return load(uid,thread);
+    };
+    await h.request(p);release();await h.pump();
+    assert.equal(h.db.next().tries,1);
+    await h.tick(500);await h.send(h.admin(81,"/ban"));
+    await h.tick(700);await h.send(h.admin(81,"/unban"));await h.send(h.admin(81,"/trust"));
+    h.restart();await h.tick(5500);await h.cold(p);await h.tick(4000);
+    assert.deepEqual(h.sent(),[]);
+    assert.equal(h.notes().filter(n=>n.reply_parameters?.message_id===20).length,1);
+    await h.send(h.fresh(21));assert.deepEqual(h.sent(),[21]);
+    assert.equal(h.meta().pending,0);
+  });
+
+test("legacy tasks use both clocks and a no-op unban preserves new work",async t=>{
+  const h=setup(t),old=Math.floor(h.now()/1000);
+  h.db.tx(()=>h.db.push({type:"private",uid:11,mid:1},9000));
+  await h.tick(1500);await h.send(h.admin(81,"/ban"));
+  await h.tick(2100);await h.send(h.admin(81,"/unban"));await h.send(h.admin(81,"/trust"));
+  await h.tick(1500);
+  h.db.tx(()=>h.db.push({type:"private",uid:11,mid:2,sent:old},5000));
+  const release=await holdRole(h,"/status");
+  await h.request(h.admin(81,"/unban"));await h.request(h.fresh(3));
+  release();await h.pump();h.restart();await h.tick(9000);await h.tick(3200);
+  assert.equal(h.db.user(11).banVersion,1);
+  assert.deepEqual(h.sent(),[3]);assert.equal(h.meta().pending,0);
+});
+
+test("a pre-upgrade quiz after unban cannot release unproven references alongside fresh items",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/ban"));await h.tick(2000);
+  await h.send(h.admin(81,"/unban"));await h.tick(2000);
+  await h.send(h.fresh(10));
+  h.db.tx(()=>{
+    const u=h.db.user(11);delete u.banVersion;delete u.pending[0].banVersion;h.db.save(u);
+  });
+  h.restart();await h.tick(2500);await h.send(h.fresh(11));
+  await h.send(h.answer(11,h.db.user(11).challenge));await h.tick(4500);
+  assert.deepEqual(h.sent(),[11]);
+  assert.equal(h.notes().filter(n=>n.reply_parameters?.message_id===10 && /未转发.*编号 10/.test(n.text)).length,1);
+  assert.equal(h.meta().pending,0);
+});
+
+for(const lag of [0,2400])for(const other of [false,true])
+  test("pause while album tasks await role lookup: lag="+lag+" distinct="+other,async t=>{
+    const h=setup(t);h.advance(240);
+    const a=h.fresh(10,"q"),b=h.fresh(11,"q"),last=h.fresh(12,other?"other":"q");
+    h.advance(lag);
+    const release=await holdRole(h,"/pause");
+    await h.request(a);await h.request(b);
+    const sending=Promise.withResolvers(),done=Promise.withResolvers();
+    h.override=(m,body)=>{
+      if(m==="sendMessage" && body.chat_id===-100123){sending.resolve();return done.promise;}
+    };
+    release();await sending.promise;h.advance(1300);
+    assert.equal(h.db.service.until,-1);
+    assert.equal(await h.request(last),200);
+    const inline=h.lastResponse.headers.get("content-type")?.includes("json")?[await h.lastResponse.json()]:[];
+    h.override=undefined;done.resolve({ok:true,result:{message_id:85,chat:{id:-100123}}});
+    await h.tick(100);await h.tick(6100);h.restart();await h.cold(last);await h.tick(3100);
+    const notes=[...inline,...h.notes()];
+    assert.equal(notes.length,other?2:1);
+    assert.equal(notes.filter(n=>/2 项已取消.*任务 2、3.*只补发缺项/.test(n.text)).length,1);
+    assert.deepEqual(h.sent(),[]);assert.equal(h.meta().pending,0);
+    assert.equal(await h.ctx.storage.getAlarm(),null);
+  });

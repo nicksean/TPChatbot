@@ -205,7 +205,7 @@ export class Store {
   }
   // Only true admits an update. A reason identifies a fresh denial, null
   // suppresses a duplicate or a penalty already in force.
-  allowPrivate(x,onWait,onBlock,u,onPaced,onLimit) {
+  allowPrivate(x,onWait,onBlock,u,onRateSave,onLimit) {
     const now=this.now();
     const media=isMedia(x),m=this.meter;
     const block=(scope,ms,why)=>onBlock?.(scope,ms??((m.day+1)*DAY-now),why);
@@ -242,6 +242,15 @@ export class Store {
     const accepted=media ? admitMedia(v,m,x,now,eligible,block,verified) : eligible || "rate";
     if(accepted===null) return null;
     if(accepted==="tail") return "groups";
+    // Store queued album task IDs with the existing bounded rate record.
+    // Defer its single write until we know if this item needed a queue row.
+    const save=task=>{
+      if(task && x.group && !x.start) {
+        const group=v.media.groups.find(g=>g[0]===x.group);
+        (group[4]??=[]).push(task);
+      }
+      this.saveFlood(x.uid,v,now);
+    };
     if(accepted===true && plan) {
       delete v.refused;
       const slot=chargeRate(v,x,now,plan);
@@ -261,7 +270,7 @@ export class Store {
             ...args,now,...later.map(s=>s.id));
         }
         x.readyAt=slot.at;
-        onPaced(task=>{slot.id=task;this.saveFlood(x.uid,v,now);});
+        onRateSave(task=>{slot.id=task;save(task);});
         return true;
       }
     } else if(accepted==="rate") {
@@ -275,7 +284,8 @@ export class Store {
       delete v.retries;
       onWait?.(v.until-now,true);
     }
-    this.saveFlood(x.uid,v,now);
+    if(accepted===true && x.group) onRateSave(save);
+    else this.saveFlood(x.uid,v,now);
     return accepted===true || (accepted==="rate"?plan.reason:"media");
   }
 
@@ -319,10 +329,22 @@ export class Store {
        job.epoch===u.epoch && job.thread===u.thread && Array.isArray(job.ids) &&
        job.ids.length && job.ids.length<=MEDIA.items) return {row,job};
   }
-  pendingPauseAlbum(x,u) {
-    if(!u || (u.serviceEpoch||0)===(this.service.epoch||0)) return false;
-    const k=JSON.stringify([u.uid,0,0,x.group,u.epoch]);
-    return !!this.waitingAlbum(u,k);
+  pendingPauseAlbum(x,u,flood) {
+    if(!this.meter.pending) return false;
+    if(u && (u.serviceEpoch||0)!==(this.service.epoch||0)) {
+      const k=JSON.stringify([u.uid,0,0,x.group,u.epoch]);
+      if(this.waitingAlbum(u,k)) return true;
+    }
+    // While a command awaits Telegram, siblings may still be individual
+    // private tasks. Only defer to a live cancellation, never a stale ID.
+    const ids=flood?.media?.groups?.find(g=>g[0]===x.group)?.[4];
+    if(!ids?.length || ids.length>MEDIA.items) return false;
+    const row=this.run("SELECT data FROM tasks WHERE id IN ("+ids.map(()=>"?").join(",")+
+      ") AND phase='ready' AND due IS NOT NULL LIMIT 1",...ids);
+    if(!row) return false;
+    const job=JSON.parse(row.data);
+    return job.type==="private" && !job.start && job.uid===x.uid && job.group===x.group &&
+      (job.serviceEpoch||0)!==(this.service.epoch||0);
   }
   albumNotified(key) {
     return key && this.run("SELECT 1 FROM rates WHERE id=? AND stamp>?",key,this.now()-DAY);
@@ -339,7 +361,7 @@ export class Store {
     const sig=this.unseenSignature(x,prefix);
     if(!sig) return "duplicate";
     const maintenance=protectedCommand(x);
-    let wait=0, muted=false, scope, reason, savePaced, limit, user, range;
+    let wait=0, muted=false, scope, reason, saveRate, limit, user, range, pausedFlood;
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
@@ -388,8 +410,8 @@ export class Store {
       }
       const related=album || kind==="closed" || kind==="banned" || kind==="late" || kind==="boundary";
       const notified=!!(noticeKey && related && (this.albumNotified(noticeKey) ||
-        (pauseKey && album && user && this.loaded.get(user)?.normalized &&
-          this.pendingPauseAlbum(x,this.user(x.uid,true)))));
+        (pauseKey && album && this.pendingPauseAlbum(x,
+          this.loaded.get(user)?.normalized ? this.user(x.uid,true) : user,pausedFlood))));
       const queued=!notified && rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
       if(queued && album) this.markAlbumNotice(noticeKey);
       if(queued===true && kind==="banned") rememberBan(this,user,now);
@@ -446,7 +468,6 @@ export class Store {
             return stale;
           }
         }
-        let pausedFlood;
         if(x.pausedReject) {
           if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now()) return "limited";
           pausedFlood=this.flood(x.uid);
@@ -544,7 +565,7 @@ export class Store {
             return deny("full","待发消息已满，本条未转发，请稍后重发。");
           }
         }
-        const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{savePaced=save;},plan=>{limit=plan;});
+        const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{saveRate=save;},plan=>{limit=plan;});
         if(allowed==="boundary") return deny("boundary","【限流】未转发。暂停刚结束，请重发本条。");
         if(allowed==="late" || allowed==="prior")
           return deny("late","【未转发】消息延迟到达，请核对后补发。",
@@ -576,7 +597,8 @@ export class Store {
         // Do not release ahead of an earlier private message. Check the
         // conversation generation again before processing delayed items.
         x.pacedEpoch=user?.epoch||1;
-        savePaced(this.push(x,Math.max(0,x.readyAt-this.now())));
+        x.banVersion=user?.banVersion||0;
+        saveRate(this.push(x,Math.max(0,x.readyAt-this.now())));
         return "delayed";
       }
       // Buffer only references from the allowlisted group. No user mutation,
@@ -588,12 +610,15 @@ export class Store {
       const head=x.type==="private" && x.group && m.pending ? this.next() : null;
       const handled=(!m.pending || head?.due>this.now()) && inline && inline(x,head,user);
       if(handled) {
+        saveRate?.();
         if(handled==="appended" && head) return {sleepUntil:head.due};
         if(!m.pending) return "handled";
         if(x.group && this.due()>this.now()) return "delayed";
         return "queued";
       }
-      this.push(x);
+      if(x.type==="private") x.banVersion=user?.banVersion||0;
+      const id=this.push(x);
+      saveRate?.(id);
       return "queued";
     },!maintenance,this.scope,false,"intake");
     // No denial was committed. Preserve read accounting but never publish
@@ -682,7 +707,7 @@ export class Store {
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
     const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
     const sql="INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)";
-    const link=data.readyAt || data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt" || data.type==="staffResult";
+    const link=data.readyAt || (data.type==="private" && data.group) || data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt" || data.type==="staffResult";
     return this.run(link?sql+" RETURNING id":sql,due,now,encode(data))?.id;
   }
   due() {

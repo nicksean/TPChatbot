@@ -95,6 +95,23 @@ export function previousSession(u,sent) {
   return sent>0 && sent<=u?.reopenedSecond;
 }
 
+// Only a real unban advances this fence. No-op controls and verification
+// changes must not invalidate otherwise eligible queued messages.
+export function liftBan(u,now) {
+  endRestriction(u,u.bannedAt,now,"ban",now);
+  u.unbannedSecond=Math.max(u.unbannedSecond||0,Math.floor(now/1000));
+  u.banVersion=(u.banVersion||0)+1;
+  u.ban=false;
+}
+
+export function beforeUnban(u,x,born) {
+  if(x.sent>0 && x.sent<=u.unbannedSecond) return true;
+  if(x.banVersion!==undefined) return x.banVersion!==(u.banVersion||0);
+  // Legacy queue rows have no version. Check their original admission
+  // time too, even when the Telegram date is missing or ahead of our clock.
+  return born>0 && Math.floor(born/1000)<=u.unbannedSecond;
+}
+
 export function duringClosure(u,sent) {
   if(!sent || !u) return false;
   if(sent<u.closeCutoff) return true;

@@ -1,5 +1,5 @@
 import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,albumOutcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
-import {setClosed,hasWriteRoom} from "./denials.js";
+import {setClosed,hasWriteRoom,beforeUnban,liftBan} from "./denials.js";
 import {staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
@@ -149,8 +149,9 @@ export class Engine extends Logic {
           return SKIP;
         }
         const u=db.user(x.uid,true);
-        if(album && db.pendingPauseAlbum(x,u)) return "limited";
-        if(u?.ban || u?.cooldown>now || db.quiet(x.uid) || (!u && this.env.LEGACY_MODE==="import") ||
+        if(u?.ban || u?.cooldown>now || (!u && this.env.LEGACY_MODE==="import")) return "limited";
+        const flood=db.flood(x.uid);
+        if(flood?.until>now || (album && db.pendingPauseAlbum(x,u,flood)) ||
            !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
         // If the same-second update returns after resume, the disposition
         // is already final. Store identifiers only, inside the notice budget.
@@ -607,10 +608,7 @@ export class Engine extends Logic {
         const u=db.service.generation && db.user(x.inherited);
         if(!db.inheritedBan(u))
           return this.notify(this.group,"未找到继承的封禁。当前话题请在话题内使用 /unban。");
-        u.ban=false;
-        u.rejectBefore=this.now();
-        u.unbannedSecond=Math.floor(u.rejectBefore/1000);
-        u.restrictionKind="ban";
+        liftBan(u,this.now());
         db.save(u);
         this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
       });
@@ -623,6 +621,10 @@ export class Engine extends Logic {
       catch(e) { if(e instanceof InvalidUser) throw e; return retry(5); }
       if(!u) return fail("unmapped");
       db.delivery(()=>{
+        // Check before completing the task, creating a quiz or routing an
+        // album. Keep the original task number in the cancellation receipt.
+        if(x.type==="private" && !u.ban && beforeUnban(u,x,row.born))
+          return this.cancel(row,x,"会话状态已变更",true);
         if(x.type==="private" && (u.ban || (x.group && u.closed) || (x.pacedEpoch && x.pacedEpoch!==u.epoch))) {
           if(!u.lastActive && !db.inheritedBan(u)) db.save(u);
           if(u.ban && this.env.LEGACY_MODE==="import") return db.finish(row);
@@ -870,7 +872,7 @@ export class Engine extends Logic {
     }
     db.save(u);
   }
-  cancel(row,x,cause) {
+  cancel(row,x,cause,recheck=false) {
     const db=this.db;
     if(x.type==="quiz" || x.type==="create") {
       db.finish(row);
@@ -889,7 +891,8 @@ export class Engine extends Logic {
       try { group=JSON.parse(x.k)[3]; } catch { /* keep the task receipt */ }
     }
     if(group) return albumOutcome(db,x.uid,group,cause,row.id,ids);
-    outcome(db,x.uid,"【未转发】"+cause+"，本批 "+ids.length+" 项已取消。任务 "+row.id,Math.min(...ids));
+    const detail=recheck ? "，请核对后重发。" : "，本批 "+ids.length+" 项已取消。";
+    outcome(db,x.uid,"【未转发】"+cause+detail+"任务 "+row.id,Math.min(...ids));
   }
   fail(row,x,reason,code,count) {
     if(reason==="partial" && x.type==="send" && x.ids?.length>1) {

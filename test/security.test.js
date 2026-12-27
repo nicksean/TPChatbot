@@ -1585,6 +1585,8 @@ test("migration isolates old topics, trust, pending albums, challenges and updat
   assert.ok(h.db.user(12).ban);
   await h.post(h.admin(0,"/unban 12"));
   assert.equal(h.db.user(12).ban,false);
+  assert.equal(h.db.user(12).banVersion,1);
+  assert.equal(h.db.user(12).unbannedSecond,Math.floor(h.now()/1000));
   h.advance(2000);await h.post(h.pm(12,4));assert.ok(h.db.user(12).challenge);
 });
 test("migration rejects bad signatures, origins, old secrets, swapped targets and missing privileges before registration",async t=>{
