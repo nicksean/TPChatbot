@@ -2264,3 +2264,64 @@ test("notice cycle: legacy recovery and quiz notices cannot override current sta
   assert.equal(h.count("editMessageText"),0);assert.equal(h.count("answerCallbackQuery"),0);
   assert.deepEqual(h.notes().map(n=>n.text),["未能确认投递，任务 202"]);
 });
+
+// A retryable wrong-answer popup belongs only to the latest live attempt.
+for(const change of ["correct","reset","trust","retry","newer","cooldown","expired","newQuiz","newSession"])
+  for(const cold of [false,true])test("wrong callback retry: "+change+" cold="+cold,async t=>{
+    const h=setup(t),sent=[];
+    await h.send(h.admin(81,"/reset"));
+    await h.send(h.fresh(101));
+    const c=h.db.user(11).challenge, wrong=(c.correct+1)%4;
+    const first=h.answer(11,c,wrong), id=first.callback_query.id;
+    let retries=cold?2:1;
+    h.override=(m,b)=>{
+      if(m!=="answerCallbackQuery")return;
+      if(b.callback_query_id===id && retries>0){retries--;return {retry:2};}
+      sent.push([b.callback_query_id,b.text]);
+    };
+    await h.send(first);
+    if(cold){h.restart();await h.tick(2000);h.restart();}
+    assert.equal(retries,0);
+    await h.tick(250);
+    if(change==="correct")await h.send(h.answer(11,c));
+    if(change==="reset" || change==="trust")await h.send(h.admin(81,"/"+change));
+    if(change==="newer" || change==="cooldown"){
+      const next=h.answer(11,c,wrong);
+      await h.send(next);
+      assert.deepEqual(sent,[[next.callback_query.id,"答案错误，请重试。"]]);
+      if(change==="cooldown")await h.send(h.answer(11,c,wrong));
+    }
+    if(change==="expired")await h.tick(c.until-h.now());
+    if(change==="newQuiz" || change==="newSession")h.db.tx(()=>{
+      const u=h.db.user(11);
+      if(change==="newQuiz")u.challenge.mid++;
+      else u.epoch++;
+      h.db.save(u);
+    });
+    await h.tick(2500);await h.cold(first);await h.tick(3000);
+    assert.equal(sent.filter(([cb])=>cb===id).length,Number(change==="retry"));
+    if(change==="retry"){
+      assert.equal(h.db.user(11).challenge.fail,1);
+      assert.deepEqual(sent,[[id,"答案错误，请重试。"]]);
+    }
+    if(change==="correct")assert.equal(sent[0][1],"验证通过");
+    if(change==="cooldown"){
+      assert.match(sent.at(-1)[1],/5 分钟后/);
+      assert.equal(h.db.user(11).strikes,1);
+      assert.equal(h.notes().filter(n=>n.text.includes("未转发")).length,1);
+    }
+    assert.deepEqual(h.sent(),change==="correct"?[101]:[]);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+test("wrong callback retry: suppress only unprovable legacy advice",async t=>{
+  const h=setup(t);
+  h.db.tx(()=>{
+    for(const [cb,text] of [["1","答案错误，请重试。"],["2","验证无效或已过期，请重发消息。"],
+      ["3","请在 5 分钟后重试并重发消息。"]])
+      h.db.push({type:"answerNotice",uid:11,cb,text},2000);
+  });
+  h.restart();await h.tick(3000);
+  assert.deepEqual(h.calls.filter(c=>c.method==="answerCallbackQuery").map(c=>c.callback_query_id),["2","3"]);
+  assert.equal(h.meta().pending,0);
+});

@@ -758,6 +758,13 @@ export class Engine extends Logic {
     let u=uid>0 ? db.user(uid) : undefined;
     if(uid>0 && ["quiz","notice","answerNotice","answered"].includes(x.type)) {
       if(x.type==="notice" && !this.currentStart(x,u)) return db.delivery(()=>db.finish(row));
+      // Drop superseded attempts and legacy wrong-answer popups without
+      // a matching quiz. Cooldown and delivery notices are independent.
+      if(x.type==="answerNotice" && (x.wrongAttempt!==undefined || x.text==="答案错误，请重试。")) {
+        const c=u?.challenge;
+        if(!c || u.ban || u.closed || u.epoch!==x.epoch || c.mid!==x.quizMid ||
+           c.fail!==x.wrongAttempt || !(c.until>this.now())) return db.delivery(()=>db.finish(row));
+      }
       // A newer verification, even in the same topic, cannot validate an
       // earlier quiz. Unversioned success jobs cannot establish ownership.
       if((x.type==="answered" || (x.type==="answerNotice" && (x.verifiedUntil!==undefined || x.text==="验证通过"))) &&

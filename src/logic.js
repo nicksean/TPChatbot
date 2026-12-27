@@ -178,7 +178,7 @@ export class Logic {
 
   answer(u,x) {
     const c=u.challenge;
-    let changed=false, success, text="验证无效或已过期，请重发消息。";
+    let changed=false, success, wrong, text="验证无效或已过期，请重发消息。";
     if(!u.ban && !u.closed && c && c.token===x.token && c.mid===x.mid && c.until>this.now()) {
       changed=true;
       if(x.choice===c.correct) {
@@ -200,9 +200,13 @@ export class Logic {
         if(u.cooldown) endRestriction(u,u.cooledAt,u.cooldown,"cooldown",this.now());
         u.cooledAt=this.now();
         u.cooldown=u.cooledAt+minutes*60000;
-      } else text="答案错误，请重试。";
+      } else {
+        text="答案错误，请重试。";
+        wrong={epoch:u.epoch,quizMid:c.mid,wrongAttempt:c.fail};
+      }
     }
-    if(!u.ban && (changed || !(u.cooldown>this.now()))) this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text,...success});
+    if(!u.ban && (changed || !(u.cooldown>this.now())))
+      this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text,...(success??wrong)});
     if(success) this.release(u);
     return changed;
   }
