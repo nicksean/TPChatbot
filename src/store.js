@@ -508,6 +508,8 @@ export class Store {
               p && historical("pause",Math.floor(p.pausedAt/1000)+1,Math.floor(p.until/1000)));
           }
         }
+        if(x.type==="private" && user?.topicLostSecond && !x.sent && !user.closed)
+          return deny("boundary","【未转发】无法确认发送时间，请核对后重发。",undefined,true);
         if(x.type==="private" && x.sent) {
           // A later pause or ban must not turn a proven earlier refusal
           // into an unknown pre-pause submission or an ambiguous boundary.
@@ -534,7 +536,7 @@ export class Store {
           // No evidence that an unresolved pre-close submission was ever
           // processed. Keep exact identity and the local write reserve.
           if(previousSession(user,x.sent))
-            return deny("boundary",x.sent===user.reopenedSecond ?
+            return deny("boundary",x.sent===user.reopenedSecond && x.sent!==user.topicLostSecond ?
               "【未转发】会话刚重开，请核对后重发。" : "【未转发】原会话已结束，请核对后重发。",
               undefined,true);
           // An older, completed cutoff is final even across a later pause
@@ -664,6 +666,22 @@ export class Store {
     return result;
   }
 
+  // Evidence for a private failure notice only. Never use it to route a
+  // message, identify a user or authorize recovery. GC can lag behind expiry.
+  rememberLostTopic(thread,now) {
+    this.run("INSERT OR REPLACE INTO rates VALUES(?,?,?)","lostTopic:"+this.seenPrefix+thread,0,now);
+  }
+  lostReply(x,task) {
+    const topic=this.seenPrefix+x.thread;
+    if(!this.run("SELECT 1 FROM rates WHERE id=? AND stamp>?","lostTopic:"+topic,this.now()-DAY)) return;
+    const actor=x.type==="admin"?x.uid:x.actor;
+    const key=x.group && "lostAlbum:"+topic+":"+actor+":"+x.group;
+    if(key && this.albumNotified(key)) return false;
+    const queued=staffReport(this,x,"lost",task);
+    if(key && queued) this.markAlbumNotice(key);
+    return queued;
+  }
+
   stageStaff(x) {
     const now=this.now(), state=this.meter.service;
     const key="staff:"+JSON.stringify([state?.generation||0,state?.epoch||0,x.uid,x.thread,x.group]);
@@ -672,7 +690,12 @@ export class Store {
     const row=this.run("SELECT u.uid,u.thread,u.data,t.id,t.due,t.data AS batch FROM users u "+
       "LEFT JOIN rates r ON r.id=? LEFT JOIN tasks t ON t.id=r.value AND t.phase='ready' "+
       "AND t.tries=0 AND t.due>? WHERE u.thread=?",key,now,x.thread);
-    if(!row) return "handled";
+    if(!row) {
+      const queued=this.lostReply(x);
+      if(queued===undefined) return "handled";
+      this.meter.staffFailed=(this.meter.staffFailed||0)+1;
+      return {denied:"staff",queued};
+    }
     let u;
     try { u=this.decodeUser(row.uid,row); }
     catch(e) { if(e instanceof InvalidUser) return "handled"; throw e; }

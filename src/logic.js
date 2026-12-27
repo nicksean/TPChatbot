@@ -70,11 +70,12 @@ export class Logic {
 
   // Queue a single terminal result before dropping a buffer, in the same
   // transaction. Do not expose the other messages or their contents.
-  cancelBuffer(u,cause,task) {
+  cancelBuffer(u,cause,task,advice="") {
     if(!u.pending.length) return;
     const text="【未转发】"+cause+"，暂存的 "+u.pending.length+" 项已取消。";
-    outcome(this.db,u.uid,text+(task?"任务 "+task:""),u.pending[0].mid);
+    const id=outcome(this.db,u.uid,text+advice+(task?"任务 "+task:""),u.pending[0].mid);
     u.pending=[];
+    return id;
   }
 
   challenge(u,x) {
@@ -118,7 +119,7 @@ export class Logic {
       return;
     }
     // Recheck after the queue wakes, including old jobs without pacedEpoch.
-    if(previousSession(u,x.sent) || beforeUnban(u,x)) {
+    if(previousSession(u,x.sent) || beforeUnban(u,x) || (u.topicLostSecond && !x.sent)) {
       rejection(db,x,"boundary",0,undefined,undefined,"【未转发】会话状态已变更，请核对后重发。");
       return;
     }
@@ -166,6 +167,7 @@ export class Logic {
       }
       const item={mid:x.mid,group:x.group};
       if(u.unbannedSecond) item.banVersion=u.banVersion||0;
+      if(u.topicLostSecond) item.sent=x.sent;
       u.pending.push(item);
     }
     if(!verified) return;
@@ -205,13 +207,13 @@ export class Logic {
 
   release(u) {
     if(!u.pending.length || u.closed || u.ban || !trusted(u,this.now())) return;
-    // A previous build could leave pre-ban IDs in an unanswered quiz.
-    // Only accounts with a recorded unban need this bounded release check.
-    if(u.unbannedSecond) {
-      const version=u.banVersion||0;
-      const stale=u.pending.filter(item=>item.banVersion!==version);
+    // Check only affected buffers, including older references without proof.
+    if(u.unbannedSecond || u.topicLostSecond) {
+      const current=item=>(!u.unbannedSecond || item.banVersion===(u.banVersion||0)) &&
+        (!u.topicLostSecond || item.sent>u.topicLostSecond);
+      const stale=u.pending.filter(item=>!current(item));
       if(stale.length) {
-        u.pending=u.pending.filter(item=>item.banVersion===version);
+        u.pending=u.pending.filter(current);
         outcome(this.db,u.uid,"【未转发】无法确认旧消息所属会话，请核对后补发。编号 "+
           stale.map(item=>item.mid).join("、"),stale[0].mid);
         if(!u.pending.length) return;
@@ -412,12 +414,30 @@ export class Logic {
   }
 
   lost(u,notify=true) {
-    this.cancelBuffer(u,"原话题不可用");
+    if(u.thread) {
+      // End an active session atomically with unlinking. Restricted users
+      // still have to pass the separate /open and /unban checks.
+      const now=this.now();
+      if(!u.closed && !u.ban) this.advanceSession(u,now);
+      u.topicLostSecond=Math.max(u.topicLostSecond||0,Math.floor(now/1000));
+      this.db.rememberLostTopic(u.thread,now);
+    }
+    if(u.pending.length) {
+      const groups=new Set(u.pending.map(item=>item.group).filter(Boolean));
+      const advice=notify && !u.ban ? "请重新验证，"+(groups.size?"核对整组后只补发缺项。":"核对后补发。") : "";
+      const id=this.cancelBuffer(u,"原话题不可用",undefined,advice);
+      if(id) {
+        for(const group of groups) this.db.markAlbumNotice(this.db.albumNoticeKey({uid:u.uid,group}));
+        notify=false;
+      }
+    }
+    // A pending private flush will issue its own actionable album outcome.
+    if(notify && Object.values(u.albums).some(a=>a.private && a.task)) notify=false;
     expire(u);
     u.thread=null;
     u.verified=0;
     delete u.creating;
-    if(notify && !u.ban) this.notify(u.uid,"原话题不可用，请重新发送消息并验证。");
+    if(notify && !u.ban) this.notify(u.uid,"原话题不可用。请重新验证，只补发确认缺少的消息。");
   }
 
   plan(x,u) {

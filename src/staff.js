@@ -20,7 +20,10 @@ export function staffReport(db,x,kind,task,delay=0) {
   const ids=x.ids || (x.mid?[x.mid]:[]);
   let key;
   if(kind==="limit") m.staffLimited=(m.staffLimited||0)+1;
-  if(kind==="limit" || kind==="paused" || kind==="changed" || kind==="session" || kind==="undated") {
+  // A lost album has one durable reminder even when its parts arrive
+  // separately. Plain replies can share a short pending report instead.
+  if((kind==="lost" && !x.group) || kind==="limit" || kind==="paused" ||
+     kind==="changed" || kind==="session" || kind==="undated") {
     key="staffAlert:"+JSON.stringify([m.service?.generation||0,m.service?.epoch||0,actor,
       kind,x.thread,x.epoch,x.cb?"button":"message",x.group||x.key||x.k||"",x.cmd||""]);
     const pending=db.run("SELECT t.id,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due IS NOT NULL",key);
@@ -49,6 +52,12 @@ export function staffReport(db,x,kind,task,delay=0) {
 }
 
 export function staffBody(x) {
+  if(x.kind==="lost") {
+    const subject=x.album?"相册有项目未发送":"回复未发送";
+    const refs=x.album?"定位编号 "+x.ids[0]:"消息编号 "+x.ids.join("、");
+    return {chat_id:x.actor,protect_content:true,
+      text:"【"+subject+"】话题 "+x.thread+" 已失效。"+refs+"。请在新话题核对后"+(x.album?"只补发缺项。":"重发。")};
+  }
   if(x.kind==="superseded") return {chat_id:x.actor,protect_content:true,
     text:"【指令 "+x.cmd+" 未执行】已被后续操作取代。话题 "+x.thread+"，请用 /info 核对。"};
   if(x.kind==="pausePrior") return {chat_id:x.actor,protect_content:true,

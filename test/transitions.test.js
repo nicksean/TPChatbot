@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {webhook} from "../src/edge.js";
 import {rig} from "./fixture.js";
 
-function setup(t,seed=true) {
-  const h=rig();
+function setup(t,seed=true,legacy=false) {
+  const h=rig(legacy);
   t.mock.method(Date,"now",h.now);
   t.mock.method(console,"warn",()=>{});
   t.after(()=>h.raw.close());
@@ -1574,7 +1574,7 @@ for(const mode of ["ban","close","both"])for(const reverse of [false,true])
     const flags=()=>{const u=h.db.user(11);return [u.closed,u.ban,u.thread,u.verified];};
     const before=[mode!=="ban",mode!=="close",null,0];
     assert.deepEqual(flags(),before);
-    assert.equal(h.notes().filter(x=>/重新发送消息并验证/.test(x.text)).length,0);
+    assert.equal(h.notes().filter(x=>/原话题不可用|重新发送消息并验证/.test(x.text)).length,0);
     assert.ok(h.notes(-100123).some(x=>/失效/.test(x.text)&&x.text.includes("11")));
     const tie=general(h,mode==="ban"?"/unban 11":"/open 11");
     await h.tick(2200);h.restart();await h.cold(delayed);await h.cold(tie);
@@ -1742,4 +1742,188 @@ test("a failed cleanup write never authorizes recovery by user ID",async t=>{
   const u=h.db.user(11);assert.ok(u.ban);assert.equal(u.thread,81);
   assert.equal(u.lostTopic,undefined);
   assert.ok(h.notes(-100123).every(m=>!m.text.includes("已失效")));
+});
+
+async function invalidate(h,via="cleanup") {
+  const missing={rejected:true,missing:true,issue:"E201"};
+  h.override=(m,b)=>{
+    if(via==="cleanup" && m==="sendChatAction")return missing;
+    if(m==="forwardMessage" && b.message_id===105)return via==="ambiguous"?
+      {ok:true,result:{message_id:99,chat:{id:-100123},message_thread_id:555}}:missing;
+  };
+  await h.send(via==="cleanup"?general(h,"/cleanup"):h.fresh(105));
+  h.override=undefined;
+  assert.equal(h.db.user(11).thread,null);
+}
+
+for(const via of ["cleanup","E201","ambiguous"])for(const group of ["","album"])
+  test("lost topic fences late, 503 and same-second private items "+via+" "+group,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const late=h.fresh(100,group),retry=h.fresh(101,group);
+    const get=h.env.BOT.get;
+    h.env.BOT.get=()=>({fetch:async()=>new Response(null,{status:503})});
+    assert.equal((await h.cold(retry)).status,503);h.env.BOT.get=get;
+    await h.tick(2500);await invalidate(h,via);
+    const tie=h.fresh(106,group);
+    assert.equal(h.db.user(11).reopenVersion,1);
+    assert.equal(h.db.user(11).reopenedSecond,tie.message.date);
+    h.restart();await h.tick(2400);
+    await h.cold(retry);await h.cold(tie);
+    assert.equal(h.db.user(11).challenge,undefined);
+    await h.send(h.fresh(110,group));await h.tick(2200);
+    const u=h.db.user(11);
+    assert.deepEqual(u.pending.map(p=>p.mid),[110]);
+    await h.send(h.answer(11,u.challenge));await h.tick(6500);
+    h.restart();await h.cold(late);await h.cold(retry);await h.cold(tie);
+    await h.tick(65000);await h.send(h.fresh(120,"",12));await h.tick(6500);
+    const sent=h.calls.filter(c=>c.method.startsWith("forward") && c.message_thread_id!==81);
+    assert.deepEqual(sent.map(c=>[c.from_chat_id,c.message_thread_id,c.message_id]),[[11,101,110],[12,82,120]]);
+    const notes=h.notes().filter(c=>[100,101,106].includes(c.reply_parameters?.message_id));
+    assert.ok(notes.length && notes.every(c=>/未转发/.test(c.text)&&!/刚重开/.test(c.text)));
+    if(group) {assert.equal(notes.length,1);assert.match(notes[0].text,/只补发缺项/);}
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+for(const group of ["","a"])test("topic loss invalidates unpaced retries and legacy rows "+group,async t=>{
+  const h=setup(t),release=await holdRole(h,"/status");
+  const p=h.fresh(61,group);p.message.date+=7;
+  const load=h.bot.load.bind(h.bot);
+  h.bot.load=async(uid,thread)=>{
+    if(uid===11){h.bot.load=load;throw Error("temporary read failure");}
+    return load(uid,thread);
+  };
+  await h.request(p);release();await h.pump();
+  const before=h.db.next();
+  assert.equal(before.tries,1);assert.equal(JSON.parse(before.data).pacedEpoch,undefined);
+  h.db.tx(()=>h.db.push({type:"private",uid:11,mid:62},6000));
+  await h.tick(1250);await invalidate(h);h.restart();
+  await h.tick(6500);await h.cold(p);await h.tick(2400);
+  assert.equal(h.db.user(11).challenge,undefined);
+  assert.ok(h.notes().some(c=>c.reply_parameters?.message_id===61 && /未转发/.test(c.text)));
+  await h.send(h.fresh(63));await h.send(h.answer(11,h.db.user(11).challenge));
+  await h.tick(6500);assert.deepEqual(h.sent(),[63]);assert.equal(h.meta().pending,0);
+});
+
+test("loss cancels the pending quiz, no undated or stale references reach the replacement",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/reset"));await h.send(h.fresh(71));
+  const old=h.answer(11,h.db.user(11).challenge);
+  await h.tick(1500);await invalidate(h);await h.tick(3000);
+  h.restart();await h.cold(old);await h.cold(h.pm(11,72));await h.tick(2500);
+  assert.equal(h.db.user(11).challenge,undefined);
+  assert.equal(h.notes().filter(c=>c.reply_parameters?.message_id===71 && /已取消/.test(c.text)).length,1);
+  assert.ok(h.notes().some(c=>c.reply_parameters?.message_id===72 && /未转发/.test(c.text)));
+  await h.send(h.fresh(73));
+  h.db.tx(()=>{const u=h.db.user(11);u.pending.push({mid:74});h.db.save(u);});
+  await h.send(h.answer(11,h.db.user(11).challenge));await h.tick(6200);
+  assert.deepEqual(h.sent(),[73]);assert.equal(h.meta().pending,0);
+});
+
+for(const via of ["cleanup","E201"])for(const kind of ["text","file","album","split"])
+  test("only the original admin receives one private former-topic notice "+via+" "+kind,async t=>{
+    const h=setup(t),album=kind==="album"||kind==="split";
+    const a=staffReply(h,album?"old":"",kind==="file"),b=staffReply(h,"old");
+    if(kind==="split")await h.send(a);
+    await h.tick(100);await invalidate(h,via);h.restart();await h.tick(1300);
+    await h.cold(a);await h.tick(6100);await h.tick(1300);
+    if(album)await h.cold(b);
+    await h.tick(4600);h.restart();await h.cold(a);if(album)await h.cold(b);
+    await h.tick(3000);
+    assert.deepEqual(h.copied(),[]);assert.equal(h.notes(44).length,1);
+    const alert=h.notes(44)[0];
+    assert.equal(alert.protect_content,true);
+    assert.match(alert.text,/未发送.*话题 81.*失效.*新话题/);
+    if(album)assert.match(alert.text,/只补发缺项/);
+    assert.equal(h.notes(33).length,0);assert.equal(h.meta().staffReports,1);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+for(const kind of ["unlinked","expired","revoked","budget","generation","rollback"])
+  test("former-topic report requires scoped recent proof, live role and budget "+kind,async t=>{
+    const h=setup(t);
+    if(kind==="rollback") {
+      assert.throws(()=>h.db.tx(()=>{
+        const u=h.db.user(11);h.bot.lost(u,false);h.db.save(u);throw Error("abort");
+      }),/abort/);
+      assert.equal(h.db.user(11).thread,81);assert.equal(h.db.user(11).reopenVersion,undefined);
+      h.db.tx(()=>{const u=h.db.user(11);u.thread=null;h.db.save(u);});
+    } else if(kind==="unlinked")h.db.tx(()=>{const u=h.db.user(11);u.thread=null;h.db.save(u);});
+    else await invalidate(h);
+    if(kind==="expired")h.advance(86400000);
+    if(kind==="revoked")h.roles.delete(44);
+    if(kind==="budget")h.db.tx(m=>m.staffReports=60);
+    if(kind==="generation")h.db.tx(m=>m.service={generation:1});
+    h.restart();await h.send(staffReply(h));await h.send(staffReply(h,"old"));await h.tick(6200);
+    assert.deepEqual(h.copied(),[]);assert.deepEqual(h.notes(44),[]);
+    if(kind==="budget"){assert.equal(h.meta().staffReports,60);assert.equal(h.meta().staffUnreported,2);}
+    if(!["revoked","budget"].includes(kind))assert.equal(h.meta().staffReports||0,0);
+    assert.equal(h.meta().pending,0);
+  });
+
+for(const via of ["waiting","flushed","E201","buffer","queued"])
+  test("lost topic fences a split private album with a single reminder "+via,async t=>{
+    const h=setup(t);
+    if(via==="buffer")await h.send(h.admin(81,"/reset"));
+    const a=h.fresh(91,"split"),b=h.fresh(92,"split");
+    if(via==="queued") {
+      h.db.tx(()=>h.db.push({type:"private",uid:11,mid:91,sent:a.message.date,group:"split",reopenVersion:0},4000));
+    } else await h.send(a);
+    await h.tick(100);
+    if(via==="E201") {
+      h.override=m=>m==="forwardMessage"?{rejected:true,missing:true,issue:"E201"}:undefined;
+      await h.tick(5200);h.override=undefined;
+      assert.equal(h.db.user(11).thread,null);
+    } else await invalidate(h);
+    if(via==="flushed")await h.tick(5400);
+    h.restart();await h.cold(b);await h.tick(6500);h.restart();await h.cold(b);await h.tick(6200);
+    const notes=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(notes.length,1);assert.match(notes[0].text,/未转发.*只补发缺项/);
+    assert.equal(h.db.user(11).challenge,undefined);
+    await h.send(h.fresh(93,"split"));await h.tick(2300);
+    await h.send(h.answer(11,h.db.user(11).challenge));await h.tick(6200);
+    assert.deepEqual(h.calls.filter(c=>c.method.startsWith("forward") && c.message_thread_id===101)
+      .map(c=>c.message_id),[93]);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+test("former-topic album markers isolate actors and topics and recheck roles after 429",async t=>{
+  const h=setup(t);await invalidate(h);h.seed(12,82);await h.tick(1300);
+  h.override=m=>m==="sendChatAction"?{rejected:true,missing:true,issue:"E201"}:undefined;
+  await h.send(general(h,"/cleanup"));assert.equal(h.db.user(12).thread,null);
+  const photo=(thread,actor)=>{
+    const p=h.admin(thread,"",actor,"same");p.message.photo=[{}];
+    p.message.date=Math.floor(h.now()/1000);return p;
+  };
+  h.override=(m,b)=>m==="sendMessage" && b.chat_id===44?{retry:4}:undefined;
+  await h.send(photo(81,44));await h.send(photo(81,33));await h.tick(1500);
+  await h.send(photo(82,33));h.restart();h.roles.delete(44);h.override=undefined;
+  await h.tick(5200);await h.send(photo(81,44));await h.tick(5200);
+  assert.deepEqual(h.copied(),[]);
+  assert.equal(h.notes(44).length,1);assert.equal(h.meta().staffUnreported,1);
+  assert.deepEqual(h.notes(33).map(x=>x.text.match(/话题 (\d+)/)[1]),["81","82"]);
+  assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+});
+
+test("former-topic replies cannot resurrect a frozen legacy mapping",async t=>{
+  const h=setup(t,true,true);
+  h.env.TOPIC_MAP={get:async key=>({"thread:81":"11","user:11":'{"thread_id":81}'}[key]??null)};
+  const a=staffReply(h,"old"),b=staffReply(h,"old"),old=h.fresh(601);
+  await h.tick(1200);await invalidate(h);h.restart();await h.tick(1300);
+  await h.cold(a);await h.tick(1600);await h.cold(b);await h.cold(old);await h.tick(2300);
+  assert.equal(h.db.user(11).challenge,undefined);
+  assert.equal(h.notes(44).length,1);assert.match(h.notes(44)[0].text,/相册.*未发送.*只补发缺项/);
+  await h.send(h.fresh(602));await h.send(h.answer(11,h.db.user(11).challenge));await h.tick(3200);
+  assert.deepEqual(h.sent(),[602]);assert.deepEqual(h.copied(),[]);
+  assert.equal(h.db.user(11).thread,101);assert.equal(h.meta().pending,0);
+});
+
+test("former-topic reports combine only eligible replies and never execute old controls",async t=>{
+  const h=setup(t),a=staffReply(h),b=staffReply(h);
+  await invalidate(h);await h.tick(1300);
+  await h.send(a);await h.send(b);await h.send(h.admin(81,"/ban",44));
+  const event=h.admin(81,"",44);event.message.forum_topic_closed={};await h.send(event);
+  await h.tick(1600);h.restart();await h.cold(a);await h.cold(b);await h.tick(1300);
+  assert.equal(h.notes(44).length,1);assert.match(h.notes(44)[0].text,/未发送.*消息编号 1、2/);
+  const u=h.db.user(11);assert.ok(!u.ban && !u.closed && !u.thread);
+  assert.deepEqual(h.copied(),[]);assert.equal(h.meta().pending,0);
 });

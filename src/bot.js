@@ -13,6 +13,14 @@ import {Store, SKIP, ScopeError, BudgetError, QueueFull, InvalidUser, DAY, LIMIT
 import {Logic} from "./logic.js";
 export {webhook} from "./edge.js";
 
+// Promoted private albums retain the original JSON key, not the group field.
+function privateGroup(x) {
+  if(x.group) return x.group;
+  if(x.k) {
+    try { return JSON.parse(x.k)[3]; } catch { /* keep the task receipt */ }
+  }
+}
+
 class OutboundBusy extends Error {}
 class Delay extends Error {
   constructor(ms) { super("defer without retry"); this.ms=ms; }
@@ -618,6 +626,7 @@ export class Engine extends Logic {
     if(x.type==="admin" && x.boundary) {
       return db.delivery(()=>{
         db.finish(row);
+        if(db.lostReply(x,row.id)!==undefined) return;
         if(db.take("boundary:"+x.uid,1,60000))
           this.notify(this.group,"服务刚恢复，本条回复未转发，请稍后重发。",x.thread);
       });
@@ -647,7 +656,7 @@ export class Engine extends Logic {
         // album. Keep the original task number in the cancellation receipt.
         if(x.type==="private" && !u.ban && !u.closed &&
            (beforeUnban(u,x,row.born) || crossedReopen(u,x,row.born)))
-          return this.cancel(row,x,"会话状态已变更",true);
+          return this.cancel(row,x,"会话状态已变更",{recheck:true,u});
         if(x.type==="private" && (u.ban || (x.group && u.closed) || (x.pacedEpoch && x.pacedEpoch!==u.epoch))) {
           if(!u.lastActive && !db.inheritedBan(u)) db.save(u);
           if(u.ban && this.env.LEGACY_MODE==="import") return db.finish(row);
@@ -728,7 +737,7 @@ export class Engine extends Logic {
     if(x.type==="flush") {
       db.delivery(()=>{
         const a=u?.albums[x.k];
-        if(!a || u.epoch!==x.epoch || (a.task && a.task!==row.id)) return this.cancel(row,x,"会话状态已改变");
+        if(!a || u.epoch!==x.epoch || (a.task && a.task!==row.id)) return this.cancel(row,x,"会话状态已改变",{u});
         delete u.albums[x.k];
         db.save(u);
         const ids=a.task?x.ids:a.ids;
@@ -745,7 +754,7 @@ export class Engine extends Logic {
       if(reason) return db.delivery(()=>this.cancelStaff(row,x,reason));
     }
     const plan=this.plan(x,u);
-    if(!plan && x.type==="send") return db.delivery(()=>this.cancel(row,x,"会话已改变或验证过期"));
+    if(!plan && x.type==="send") return db.delivery(()=>this.cancel(row,x,"会话已改变或验证过期",{u}));
     if(!plan && x.type==="topic" && x.mid && u?.thread===x.thread && u.controlOrder?.topic>x.mid)
       return db.delivery(()=>{
         db.finish(row,"cancelled");
@@ -909,9 +918,22 @@ export class Engine extends Logic {
   }
   cancelStaff(row,x,kind) {
     this.db.finish(row,"cancelled");
+    if(kind==="changed" && x.group) {
+      const queued=this.db.lostReply(x,row.id);
+      if(queued!==undefined) return queued;
+    }
     return staffReport(this.db,x,kind,row.id);
   }
-  cancel(row,x,cause,recheck=false) {
+  lostAlbum(row,x,group) {
+    // Share the existing private rejection marker with late siblings. It
+    // suppresses a notification only, never admission of a new photo.
+    const db=this.db,key=db.albumNoticeKey({uid:x.uid,group});
+    if(db.albumNotified(key)) return;
+    const id=outcome(db,x.uid,"【相册有未转发项】原话题已失效。请核对整组，只补发缺项。任务 "+row.id,
+      x.ids?.length?Math.min(...x.ids):x.mid);
+    if(id) db.markAlbumNotice(key);
+  }
+  cancel(row,x,cause,{recheck=false,u}={}) {
     const db=this.db;
     if(x.type==="quiz" || x.type==="create") {
       db.finish(row);
@@ -922,11 +944,9 @@ export class Engine extends Logic {
     if(!(x.type==="send" || x.type==="flush" || (x.type==="private" && !x.start))) return db.finish(row);
     const ids=x.ids||[x.mid];
     db.finish(row,"cancelled");
-    let group=x.group;
-    if(!group && x.k) {
-      // Older private flush tasks only carried the JSON album key.
-      try { group=JSON.parse(x.k)[3]; } catch { /* keep the task receipt */ }
-    }
+    const group=privateGroup(x);
+    if(group && u?.topicLostSecond>=Math.floor(row.born/1000) && !u.ban && !u.closed)
+      return this.lostAlbum(row,x,group);
     if(group) return albumOutcome(db,x.uid,group,cause,row.id,ids);
     const detail=recheck ? "，请核对后重发。" : "，本批 "+ids.length+" 项已取消。";
     outcome(db,x.uid,"【未转发】"+cause+detail+"任务 "+row.id,Math.min(...ids));
@@ -937,6 +957,8 @@ export class Engine extends Logic {
       m.mediaPartial=(m.mediaPartial||0)+1;
     }
     this.db.finish(row,reason,code);
+    if(reason==="unmapped" && x.type==="admin" && !x.cmd && !x.event)
+      return this.db.lostReply(x,row.id);
     if(reason==="expired") {
       // The sending phase was handled first. These jobs never reached the API.
       this.releaseClaim(x,"任务已过期",row.id);
@@ -960,6 +982,10 @@ export class Engine extends Logic {
       }
     }
     if(reason!=="cancelled" && reason!=="denied" && x.type==="send") {
+      if(!x.actor && reason==="failed" && code==="E201") {
+        const group=privateGroup(x);
+        if(group) return this.lostAlbum(row,x,group);
+      }
       const text=reason==="partial" && x.ids?.length>1 ?
         "本批 "+x.ids.length+" 项未能确认全部投递，可能部分已送达。"+
         (count===undefined?"返回编号异常。":"Telegram 仅返回 "+count+" 项，无法确定具体缺项。")+
