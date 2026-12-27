@@ -333,7 +333,7 @@ export class Logic {
     // A no-op only supersedes older commands in the same family.
     if((x.cmd==="/trust" && !u.ban && u.verified==="trusted" && !u.cooldown) ||
        (x.cmd==="/unban" && !u.ban) || (x.cmd==="/ban" && u.ban))
-      return this.notify(this.group,"状态未变 "+x.cmd,u.thread);
+      return this.confirmControl(u,x,"状态未变 "+x.cmd);
     if(x.cmd==="/open" && !u.closed)
       return this.notify(this.group,"话题 "+u.thread+" · 本地会话已开启，未重复操作。");
     u.lastControl=Math.max(u.lastControl||0,x.mid);
@@ -358,7 +358,13 @@ export class Logic {
         return;
       default: throw new Error("command");
     }
-    this.notify(this.group,"本地状态已更新 "+x.cmd,u.thread);
+    this.confirmControl(u,x,"本地状态已更新 "+x.cmd);
+  }
+
+  confirmControl(u,x,text) {
+    if(x.cmd!=="/ban" && x.cmd!=="/unban") return this.notify(this.group,text,u.thread);
+    this.db.push({type:"notice",chat:this.group,text,thread:u.thread,
+      banUid:u.uid,banMid:x.mid,ban:u.ban});
   }
 
   currentTopic(u,x) {
@@ -410,7 +416,11 @@ export class Logic {
     if(!u.closed && !u.ban) delete u.lostTopic;
     this.db.save(u);
     const state=u.ban?"仍处于封禁。":u.closed?"会话仍关闭。":"用户须重新发消息并验证，旧消息不补发。";
-    this.notify(this.group,"用户 "+u.uid+(opening?" 已解除关闭。":" 已解封。")+state);
+    this.recoveryNotice(u,"用户 "+u.uid+(opening?" 已解除关闭。":" 已解封。")+state);
+  }
+
+  recoveryNotice(u,text) {
+    this.db.push({type:"notice",chat:this.group,text,recoveredUid:u.uid,epoch:u.epoch});
   }
 
   lost(u,notify=true) {

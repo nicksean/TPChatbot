@@ -1927,3 +1927,156 @@ test("former-topic reports combine only eligible replies and never execute old c
   const u=h.db.user(11);assert.ok(!u.ban && !u.closed && !u.thread);
   assert.deepEqual(h.copied(),[]);assert.equal(h.meta().pending,0);
 });
+
+for(const first of ["ban","unban","pause","resume"])for(const cold of [false,true])
+  test("429 confirmation cannot outlive a newer "+first+" decision cold="+cold,async t=>{
+    const h=setup(t),next=({ban:"unban",unban:"ban",pause:"resume",resume:"pause"})[first];
+    const thread=["ban","unban"].includes(first)?81:0;
+    const cmd=name=>h.send(h.admin(thread,"/"+name));
+    if(["unban","resume"].includes(first)){await cmd(next);await h.tick(2200);}
+    const delivered=[];
+    let retry=true;
+    h.override=(m,b)=>{
+      if(m==="sendMessage" && b.chat_id===-100123) {
+        if(retry){retry=false;return {retry:12};}
+        delivered.push(b.text);
+      }
+    };
+    await cmd(first);await h.tick(1500);await cmd(next);await h.tick(1500);
+    if(cold)h.restart();
+    await h.tick(14000);
+    assert.equal(delivered.length,1);
+    assert.ok(delivered[0].includes(thread?"/"+next:next==="pause"?"已暂停":"服务已开启"));
+    assert.equal(h.db.user(11).ban,next==="ban");
+    assert.equal(h.db.service.until===-1,next==="pause");
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+for(const cmd of ["ban","pause","status"])test("429 confirmation still arrives for current /"+cmd,async t=>{
+  const h=setup(t);
+  h.override=(m,b)=>m==="sendMessage" && b.chat_id===-100123?{retry:7}:null;
+  await h.send(h.admin(cmd==="ban"?81:0,"/"+cmd));h.override=undefined;
+  if(cmd==="ban")await h.send(h.admin(81,"/reset"));
+  if(cmd==="status")await h.send(h.admin(0,"/pause"));
+  const n=h.notes(-100123).length;
+  h.restart();await h.tick(9000);
+  assert.equal(h.notes(-100123).length,n+1);
+  assert.match(h.notes(-100123).at(-1).text,cmd==="ban"?/已更新 .*ban/:/已暂停/);
+  assert.equal(h.meta().pending,0);
+});
+
+async function pendingRetry(h) {
+  const a=h.fresh(101,"retry"),b=h.fresh(102,"retry"),late=h.fresh(103,"retry");
+  h.override=m=>m==="forwardMessages"?{retry:30}:undefined;
+  await h.send(b);await h.send(a);await h.tick(5300);h.override=undefined;
+  const task=h.db.next();
+  assert.equal(task.tries,1);assert.equal(JSON.parse(task.data).type,"send");
+  return {a,b,late,task};
+}
+
+for(const gate of ["pause","ban","close"])for(const lost of [true,false])for(const cold of [true,false])
+  test("429 album across "+gate+" loss="+lost+" cold="+cold,async t=>{
+    const h=setup(t),thread=gate==="pause"?0:81;
+    const {a,b,late,task}=await pendingRetry(h);
+    await h.send(h.admin(thread,"/"+gate));await h.tick(1300);
+    if(lost)await invalidate(h);
+    if(cold)h.restart();
+    await h.tick(1300);await h.cold(late);await h.tick(2400);
+    const undo=({pause:"/resume",ban:"/unban",close:"/open"})[gate];
+    await h.send(lost && thread?general(h,undo+" 11"):h.admin(thread,undo));
+    await h.tick(1400);if(cold)h.restart();
+    await h.tick(35000);await h.cold(b);await h.cold(a);await h.cold(late);await h.tick(2300);
+    const notes=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(notes.length,1);
+    assert.match(notes[0].text,/未转发.*101、102、103.*只补发缺项/);
+    assert.ok(notes[0].text.includes("任务 "+task.id+"。"));
+    assert.match(notes[0].text,gate==="pause"?/暂停/:gate==="ban"?/封禁/:/关闭/);
+    assert.equal(h.count("forwardMessages"),1);
+    assert.equal(h.raw.prepare("SELECT phase FROM tasks WHERE id=?").get(task.id).phase,"cancelled");
+    await h.send(h.fresh(104,"retry"));await h.tick(2200);
+    const c=h.db.user(11).challenge;if(c)await h.send(h.answer(11,c));
+    await h.tick(6500);
+    assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessage").map(c=>c.message_id),[104]);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+test("429 album rejection rolls back cancellation and receipt together",async t=>{
+  const h=setup(t),{late,task}=await pendingRetry(h);
+  await h.send(h.admin(81,"/close"));await h.tick(1500);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  sql.exec=(s,...args)=>{if(s.startsWith("UPDATE config SET usage"))throw Error("rollback");return exec(s,...args);};
+  assert.equal((await h.cold(late)).status,503);sql.exec=exec;
+  assert.equal(h.db.next().id,task.id);assert.equal(h.db.next().phase,"ready");
+  assert.equal(h.db.unseenSignature({type:"private",uid:11,mid:103,update:late.update_id}),"u:11:103");
+  h.restart();await h.cold(late);await h.tick(35000);
+  assert.equal(h.notes().length,1);assert.match(h.notes()[0].text,/101、102、103/);
+  assert.equal(h.meta().pending,0);
+});
+
+test("429 album from a valid session survives an older rejected sibling and a namesake",async t=>{
+  const h=setup(t);h.seed(12,82);
+  const late=h.fresh(98,"retry");
+  await h.send(h.admin(81,"/close"));await h.tick(1700);
+  await h.send(h.admin(81,"/open"));await h.tick(2000);
+  const {task}=await pendingRetry(h);
+  await h.send(h.admin(82,"/close"));await h.tick(1300);
+  await h.cold(h.fresh(103,"retry",12));await h.cold(late);await h.tick(34000);
+  assert.equal(h.count("forwardMessages"),2);
+  assert.deepEqual(h.calls.filter(c=>c.method==="forwardMessages").at(-1).message_ids,[101,102]);
+  assert.equal(h.raw.prepare("SELECT id FROM tasks WHERE id=?").get(task.id),undefined);
+  assert.equal(h.meta().pending,0);
+});
+
+for(const gate of ["ban","close","pause"])
+  test("429 album meets the rejected sibling only after "+gate+" was lifted",async t=>{
+    const h=setup(t),{late,task}=await pendingRetry(h),thread=gate==="pause"?0:81;
+    await h.send(h.admin(thread,"/"+gate));await h.tick(1500);
+    await h.send(h.admin(thread,({ban:"/unban",close:"/open",pause:"/resume"})[gate]));
+    await h.tick(2200);h.restart();await h.cold(late);await h.tick(36000);await h.tick(2500);
+    const notes=h.notes().filter(n=>n.reply_parameters);
+    assert.equal(notes.length,1);assert.match(notes[0].text,/未转发.*101、102、103/);
+    assert.ok(notes[0].text.includes("任务 "+task.id+"。"));
+    assert.equal(h.count("forwardMessages"),1);assert.equal(h.meta().pending,0);
+  });
+
+test("429 album sent before pause, same-second sibling leaves the cancellation to the task",async t=>{
+  const h=setup(t),{task}=await pendingRetry(h);
+  await h.send(h.admin(0,"/pause"));
+  const p=h.fresh(103,"retry"),res=await h.cold(p);
+  assert.equal(await res.text(),"OK");h.restart();await h.tick(36000);await h.tick(2200);
+  assert.equal(h.notes().length,1);
+  assert.ok(h.notes()[0].text.includes("任务 "+task.id+"。"));
+  assert.equal(h.meta().pending,0);
+});
+
+test("429 album pointer cannot cancel a send which is already in progress",async t=>{
+  const h=setup(t),{late,task}=await pendingRetry(h);
+  h.db.tx(()=>h.db.run("UPDATE tasks SET phase='sending' WHERE id=?",task.id));
+  await h.send(h.admin(81,"/close"));await h.tick(1300);await h.cold(late);
+  await h.tick(39000);await h.tick(2200);
+  assert.equal(h.raw.prepare("SELECT phase FROM tasks WHERE id=?").get(task.id).phase,"unknown");
+  assert.ok(h.notes().some(c=>c.text.includes("未能确认投递") && c.text.includes("任务 "+task.id)));
+  assert.equal(h.count("forwardMessages"),1);assert.equal(h.meta().pending,0);
+});
+
+test("429 confirmation does not revive an obsolete no-op or a pre-upgrade ban notice",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/ban"));await h.tick(1400);
+  h.override=(m,b)=>m==="sendMessage" && b.chat_id===-100123?{retry:6}:null;
+  await h.send(h.admin(81,"/ban"));h.override=undefined;
+  h.db.tx(()=>h.db.push({type:"notice",chat:-100123,thread:81,text:"本地状态已更新 /ban"},5000));
+  await h.send(h.admin(81,"/unban"));h.restart();await h.tick(8300);
+  assert.equal(h.notes(-100123).at(-1).text,"本地状态已更新 /unban");
+  assert.equal(h.db.user(11).ban,false);assert.equal(h.meta().pending,0);
+});
+
+test("429 confirmation for a recovered user cannot report a restriction already lifted",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/ban"));await h.send(h.admin(81,"/close"));await h.tick(2000);
+  await invalidate(h);await h.tick(1500);
+  h.override=(m,b)=>m==="sendMessage" && b.chat_id===-100123?{retry:8}:null;
+  await h.send(general(h,"/unban 11"));h.override=undefined;await h.tick(2000);
+  await h.send(general(h,"/open 11"));h.restart();await h.tick(10000);
+  assert.match(h.notes(-100123).at(-1).text,/用户须重新发消息并验证/);
+  assert.equal(h.meta().pending,0);
+});

@@ -1,7 +1,7 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
 import {beforeLimit,duringClosure,previousSession,closedQuiet,activeBan,gateNotice,historyNotice,restrictionAt,covers,rememberBan,rememberWait,shortenWait} from "./denials.js";
 import {replyRefusal,staffReport} from "./staff.js";
-import {apiCeiling,rejection,outcome,closedText,pastClosed} from "./feedback.js";
+import {apiCeiling,rejection,outcome,albumOutcome,closedText,pastClosed} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
 import {protectedCommand,pauseAt} from "./service.js";
@@ -329,6 +329,42 @@ export class Store {
        job.epoch===u.epoch && job.thread===u.thread && Array.isArray(job.ids) &&
        job.ids.length && job.ids.length<=MEDIA.items) return {row,job};
   }
+  // Only a confirmed Telegram 429 creates this short-lived pointer. It
+  // identifies a candidate, never authority to cancel an in-flight send.
+  rememberAlbumRetry(uid,group,id) {
+    this.run("INSERT OR REPLACE INTO rates VALUES(?,?,?)",
+      "albumRetry:"+this.seenPrefix+uid+":"+group,id,this.now());
+  }
+  albumRetry(x) {
+    if(!this.meter.pending) return;
+    const row=this.run("SELECT t.id,t.data FROM rates r JOIN tasks t ON t.id=r.value "+
+      "WHERE r.id=? AND r.stamp>? AND t.phase='ready' AND t.tries>0 AND t.due IS NOT NULL",
+      "albumRetry:"+this.seenPrefix+x.uid+":"+x.group,this.now()-DAY);
+    if(!row) return;
+    const job=JSON.parse(row.data);
+    if(job.type==="send" && !job.actor && job.uid===x.uid &&
+       job.k===JSON.stringify([x.uid,0,0,x.group,job.epoch]) &&
+       Array.isArray(job.ids) && job.ids.length && job.ids.length<MEDIA.items &&
+       job.ids.every((id,i)=>Number.isSafeInteger(id) && id>0 && id!==x.mid && (!i || id>job.ids[i-1])))
+      return {row,job};
+  }
+  cancelAlbumRetry(x,u,kind) {
+    const retry=this.albumRetry(x);
+    if(!retry) return false;
+    const {row,job}=retry;
+    // A late sibling alone says nothing about a newer session's photos.
+    // Only merge a batch whose service or user session is already invalid.
+    const pause=(job.serviceEpoch||0)!==(this.meter.service?.epoch||0);
+    if(!pause && (!u || u.epoch===job.epoch)) return false;
+    // Replacing the retry with its receipt must leave the final queue slot
+    // free. A local 503 rolls back the sibling admission and the cancellation.
+    if(this.meter.pending>=320) throw new BudgetError(false,60000,"notice");
+    const cause=pause?"服务暂停，已取消":kind==="closed"?"对话关闭，已取消":
+      kind==="banned"?"已封禁（BAN），投递取消":"会话已变更，已取消";
+    this.finish(row,"cancelled");
+    albumOutcome(this,x.uid,x.group,cause,row.id,[...job.ids,x.mid].sort((a,b)=>a-b),true);
+    return true;
+  }
   pendingPauseAlbum(x,u,flood) {
     if(!this.meter.pending) return false;
     if(u && (u.serviceEpoch||0)!==(this.service.epoch||0)) {
@@ -419,9 +455,12 @@ export class Store {
       const notified=!!(noticeKey && related && (priorSecond || this.albumNotified(noticeKey) ||
         (pauseKey && album && this.pendingPauseAlbum(x,
           this.loaded.get(user)?.normalized ? this.user(x.uid,true) : user,pausedFlood))));
-      const queued=!notified && rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
-      if(queued && album) this.markAlbumNotice(noticeKey);
-      if(queued===true && kind==="banned") rememberBan(this,user,now);
+      const combined=!notified && noticeKey && related && (kind==="closed" || kind==="banned" ||
+        x.pausedReject || previousSession(user,x.sent) || x.sent<=user?.unbannedSecond) &&
+        this.cancelAlbumRetry(x,user,kind);
+      const queued=combined || (!notified && rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last));
+      if(queued && album && !combined) this.markAlbumNotice(noticeKey);
+      if(queued===true && kind==="banned" && !combined) rememberBan(this,user,now);
       if(kind==="pause" && !queued && !notified) throw new BudgetError(false,60000,"notice");
       if(history) {
         const m=this.meter;

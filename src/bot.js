@@ -160,6 +160,10 @@ export class Engine extends Logic {
         const u=db.user(x.uid,true);
         if(u?.ban || u?.cooldown>now || (!u && this.env.LEGACY_MODE==="import")) return "limited";
         const flood=db.flood(x.uid);
+        // A ready album from before the pause owns its task-numbered
+        // receipt. Never replace it with a second inline warning.
+        const retry=album && db.albumRetry(x);
+        if(retry && (retry.job.serviceEpoch||0)!==(m.service?.epoch||0)) return "limited";
         if(flood?.until>now || (album && db.pendingPauseAlbum(x,u,flood)) ||
            !db.take("pauseOut",5,1000) || !db.take("out",24,1000) || !db.take(key,1,60000)) return "limited";
         // If the same-second update returns after resume, the disposition
@@ -515,7 +519,12 @@ export class Engine extends Logic {
     const retry=(seconds,target,identity=false)=>db.delivery(()=>{
       if(target) db.run("INSERT INTO rates VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=max(value,excluded.value),stamp=excluded.stamp",
         "retry:"+target,this.now()+seconds*1000,this.now());
-      if(!db.defer(row,seconds*1000)) {
+      if(db.defer(row,seconds*1000)) {
+        if(x.type==="send" && !x.actor) {
+          const group=privateGroup(x);
+          if(group) db.rememberAlbumRetry(x.uid,group,row.id);
+        }
+      } else {
         this.stopRetry(row,x);
         if(identity) return staffReport(db,x,"identity",row.id,Math.max(15000,seconds*1000));
         if(x.type==="send") {
@@ -529,6 +538,10 @@ export class Engine extends Logic {
     if(row.phase==="sending") return fail("unknown");
     if(business(x) && (paused(db.service,this.now()) ||
        (x.serviceEpoch||0)!==(db.service.epoch||0))) return db.delivery(()=>this.cancel(row,x,"服务暂停"));
+    // A superseded service command must not echo the newer command's
+    // status after a 429. Keep /status and the current command retryable.
+    if(x.type==="admin" && (x.cmd==="/pause" || x.cmd==="/resume") && x.mid<db.service.mid)
+      return db.delivery(()=>db.finish(row));
     if(this.now()-row.born>DAY) return fail("expired");
     // Observe a short quiet period only at wake-up. Keep an absolute deadline
     // and avoid rewriting the due index or moving the alarm for every item.
@@ -639,7 +652,7 @@ export class Engine extends Logic {
         if(x.cmd==="/unban" && db.service.generation && db.inheritedBan(u)) {
           liftBan(u,this.now());
           db.save(u);
-          return this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
+          return this.recoveryNotice(u,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
         }
         this.restoreMissingTopic(u,x);
       });
@@ -712,6 +725,22 @@ export class Engine extends Logic {
       return;
     }
     // A retried confirmation must not contradict a newer moderation action.
+    if(x.type==="notice" && x.recoveredUid) {
+      const current=db.user(x.recoveredUid);
+      if(!current || current.thread || current.epoch!==x.epoch) return db.delivery(()=>db.finish(row));
+    }
+    if(x.type==="notice" && x.banUid) {
+      const current=db.user(x.banUid);
+      if(!current || current.thread!==x.thread || current.controlOrder?.ban!==x.banMid || current.ban!==x.ban)
+        return db.delivery(()=>db.finish(row));
+    }
+    // Older, already queued notices have no command watermark. Check only
+    // the two original group templates against the still-linked account.
+    if(x.type==="notice" && x.chat===this.group && x.thread && !x.banUid &&
+       /^(?:本地状态已更新|状态未变) \/(?:un)?ban$/.test(x.text)) {
+      if(db.byThread(x.thread)?.ban!==x.text.endsWith("/ban"))
+        return db.delivery(()=>db.finish(row));
+    }
     if(x.type==="notice" && x.topicUid) {
       const current=db.user(x.topicUid);
       if(!current || current.thread!==x.topicId ||
