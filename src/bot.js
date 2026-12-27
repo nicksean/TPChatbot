@@ -725,6 +725,8 @@ export class Engine extends Logic {
       return;
     }
     // A retried confirmation must not contradict a newer moderation action.
+    if(x.type==="notice" && x.chat===this.group && !this.refreshGroupNotice(x))
+      return db.delivery(()=>db.finish(row));
     if(x.type==="notice" && x.recoveredUid) {
       const current=db.user(x.recoveredUid);
       if(!current || current.thread || current.epoch!==x.epoch) return db.delivery(()=>db.finish(row));
@@ -751,6 +753,7 @@ export class Engine extends Logic {
     const uid=x.type==="notice" ? x.chat : x.uid;
     let u=uid>0 ? db.user(uid) : undefined;
     if(uid>0 && ["quiz","notice","answerNotice","answered"].includes(x.type)) {
+      if(x.type==="notice" && !this.currentStart(x,u)) return db.delivery(()=>db.finish(row));
       const until=u?.ban?0:db.flood(uid)?.until;
       if(u?.ban || until>this.now()) {
         // A quiz rejected with 429 was never sent. Keep its original expiry

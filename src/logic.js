@@ -21,6 +21,7 @@ export function question(draw=random) {
 const token = () => crypto.randomUUID().replaceAll("-","");
 const fresh = uid => ({uid,thread:null,epoch:1,verified:0,closed:false,ban:false,albums:{},pending:[]});
 const trusted = (u,now) => u.verified==="trusted" || u.verified>now;
+const startReady="验证有效，可以发送消息。";
 const expire = (u) => {
   u.epoch++;
   u.pending=[];
@@ -171,7 +172,7 @@ export class Logic {
       u.pending.push(item);
     }
     if(!verified) return;
-    if(x.start) this.notify(u.uid,"验证有效，可以发送消息。");
+    if(x.start) db.push({type:"notice",chat:u.uid,text:startReady,startEpoch:u.epoch});
     this.release(u);
   }
 
@@ -325,9 +326,8 @@ export class Logic {
       return;
     }
     if(x.cmd==="/info") {
-      this.notify(this.group,"UID "+u.uid+" · 话题 "+u.thread+
-        (u.ban?" · 已封禁":"")+(u.closed?" · 已关闭":"")+
-        (u.verified==="trusted"?" · 永久信任":trusted(u,this.now())?" · 已验证":" · 未验证"),u.thread);
+      // Render the current mapping at dispatch, including after a 429.
+      db.push({type:"notice",chat:this.group,thread:u.thread,infoUid:u.uid});
       return;
     }
     // A no-op only supersedes older commands in the same family.
@@ -335,7 +335,8 @@ export class Logic {
        (x.cmd==="/unban" && !u.ban) || (x.cmd==="/ban" && u.ban))
       return this.confirmControl(u,x,"状态未变 "+x.cmd);
     if(x.cmd==="/open" && !u.closed)
-      return this.notify(this.group,"话题 "+u.thread+" · 本地会话已开启，未重复操作。");
+      return db.push({type:"notice",chat:this.group,topicUid:u.uid,topicId:u.thread,topicMid:x.mid,
+        closed:false,text:"话题 "+u.thread+" · 本地会话已开启，未重复操作。"});
     u.lastControl=Math.max(u.lastControl||0,x.mid);
     this.cancelBuffer(u,"会话状态已改变");
     expire(u);
@@ -346,7 +347,7 @@ export class Logic {
       case "/unban": liftBan(u,this.now()); break;
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
-        if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);
+        if(u.ban) return this.confirmControl(u,x,"请先解除封禁。");
         u.verified="trusted"; u.cooldown=0; delete u.strikes; break;
       case "/close":
       case "/open":
@@ -362,9 +363,52 @@ export class Logic {
   }
 
   confirmControl(u,x,text) {
-    if(x.cmd!=="/ban" && x.cmd!=="/unban") return this.notify(this.group,text,u.thread);
+    if(x.cmd==="/trust" || x.cmd==="/reset")
+      return this.db.push({type:"notice",chat:this.group,text,thread:u.thread,
+        verifyUid:u.uid,verifyMid:x.mid,verifyCmd:x.cmd,ban:u.ban});
     this.db.push({type:"notice",chat:this.group,text,thread:u.thread,
       banUid:u.uid,banMid:x.mid,ban:u.ban});
+  }
+
+  // Only advisory notices use these checks. Never filter a delivery outcome.
+  currentStart(x,u) {
+    if(x.startEpoch===undefined && x.text!==startReady) return true;
+    const now=this.now();
+    return u && (x.startEpoch===undefined || x.startEpoch===u.epoch) &&
+      !u.closed && !u.ban && !(u.cooldown>now) && !(u.blockedUntil>now) && trusted(u,now);
+  }
+
+  refreshGroupNotice(x) {
+    if(x.verifyUid) {
+      const u=this.db.user(x.verifyUid);
+      if(!u || u.thread!==x.thread || u.controlOrder?.verify!==x.verifyMid || u.ban!==x.ban) return false;
+      return x.verifyCmd==="/trust" ? u.ban || u.verified==="trusted" : !trusted(u,this.now());
+    }
+    // Pre-upgrade jobs have only the original text. Recognize exact templates
+    // and check the linked record before sending any assertion about it.
+    if(!x.thread) {
+      if(x.topicUid || !x.text?.startsWith("话题 ")) return true;
+      const open=/^话题 ([1-9]\d*) · 本地会话已开启，未重复操作。$/.exec(x.text);
+      return !open || this.db.byThread(Number(open[1]))?.closed===false;
+    }
+    if(x.banUid) return true;
+    if(!x.infoUid) {
+      if(x.text==="请先解除封禁。") return this.db.byThread(x.thread)?.ban===true;
+      const verification=/^(?:本地状态已更新|状态未变) \/(trust|reset)$/.exec(x.text);
+      if(verification) {
+        const u=this.db.byThread(x.thread);
+        return u && (verification[1]==="trust" ? !u.ban && u.verified==="trusted" : !trusted(u,this.now()));
+      }
+      const info=/^UID ([1-9]\d*) · 话题 ([1-9]\d*)(?: · 已封禁)?(?: · 已关闭)? · (?:永久信任|已验证|未验证)$/.exec(x.text);
+      if(!info) return true;
+      if(Number(info[2])!==x.thread) return false;
+      x.infoUid=Number(info[1]);
+    }
+    const u=this.db.user(x.infoUid);
+    if(!u || u.thread!==x.thread) return false;
+    x.text="UID "+u.uid+" · 话题 "+u.thread+(u.ban?" · 已封禁":"")+(u.closed?" · 已关闭":"")+
+      (u.verified==="trusted"?" · 永久信任":trusted(u,this.now())?" · 已验证":" · 未验证");
+    return true;
   }
 
   currentTopic(u,x) {

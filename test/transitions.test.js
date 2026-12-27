@@ -2080,3 +2080,91 @@ test("429 confirmation for a recovered user cannot report a restriction already 
   assert.match(h.notes(-100123).at(-1).text,/用户须重新发消息并验证/);
   assert.equal(h.meta().pending,0);
 });
+
+// Delivery retries must validate advice without replaying the command.
+function delayStatus(h,chat) {
+  const sent=[];
+  let first=true;
+  h.override=(method,body)=>{
+    if(method!=="sendMessage" || body.chat_id!==chat) return;
+    if(first) { first=false;return {retry:12}; }
+    sent.push(body.text);
+  };
+  return sent;
+}
+async function finishStatus(h) {
+  h.restart();await h.tick(14000);await h.tick(2100);
+  assert.equal(h.meta().pending,0);
+  assert.equal(await h.ctx.storage.getAlarm(),null);
+}
+
+for(const [first,second,expected] of [
+  ["/open","/close",/本地会话已关闭/],
+  ["/reset","/trust",/已更新 \/trust/],
+  ["/trust","/reset",/已更新 \/reset/],
+  ["/trust","/ban",/已更新 \/ban/],
+  ["/reset","/ban",/已更新 \/ban/]
+]) test("status retry drops superseded "+first+" after "+second,async t=>{
+  const h=setup(t),sent=delayStatus(h,-100123);
+  await h.send(h.admin(81,first));await h.tick(1500);
+  await h.send(h.admin(81,second));await finishStatus(h);
+  assert.equal(sent.length,1);assert.match(sent[0],expected);
+  assert.equal(h.count("getChatMember"),second==="/close"?3:2);
+});
+
+test("status retry regenerates /info with current restrictions without repeating the command",async t=>{
+  const h=setup(t),sent=delayStatus(h,-100123);
+  await h.send(h.admin(81,"/info"));await h.send(h.admin(81,"/ban"));
+  await finishStatus(h);
+  assert.deepEqual(sent,["本地状态已更新 /ban","UID 11 · 话题 81 · 已封禁 · 未验证"]);
+  assert.equal(h.count("getChatMember"),2);
+});
+
+test("status retry never reports an unlinked topic or a different user",async t=>{
+  const h=setup(t);delayStatus(h,-100123);
+  await h.send(h.admin(81,"/info"));await invalidate(h);await finishStatus(h);
+  assert.equal(h.notes(-100123).filter(n=>n.text.startsWith("UID ")).length,1);
+});
+
+for(const cmd of ["/open","/info","/trust","/reset"]) test("status retry preserves a current "+cmd,async t=>{
+  const h=setup(t),sent=delayStatus(h,-100123);
+  await h.send(h.admin(81,cmd));await finishStatus(h);
+  assert.deepEqual(sent,[h.notes(-100123)[0].text]);
+  assert.equal(h.count("getChatMember"),1);
+});
+
+test("status retry drops a trust refusal after unban",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/ban"));await h.tick(1600);
+  const sent=delayStatus(h,-100123);
+  await h.send(h.admin(81,"/trust"));await h.send(h.admin(81,"/unban"));
+  await finishStatus(h);assert.deepEqual(sent,["本地状态已更新 /unban"]);
+});
+
+for(const cmd of ["/close","/reset","/ban","/pause","cycle","expiry","unchanged"])
+  test("status retry rechecks private /start after "+cmd,async t=>{
+    const h=setup(t);
+    if(cmd==="expiry")h.db.tx(()=>{const u=h.db.user(11);u.verified=h.now()+7000;h.db.save(u);});
+    const sent=delayStatus(h,11);
+    await h.send(h.pm(11,100,"","/start"));await h.tick(1500);
+    if(cmd==="cycle"){
+      await h.send(h.admin(81,"/close"));await h.tick(1500);await h.send(h.admin(81,"/open"));
+    }else if(cmd.startsWith("/"))await h.send(h.admin(cmd==="/pause"?0:81,cmd));
+    await finishStatus(h);
+    assert.equal(sent.filter(s=>s.includes("可以发送消息")).length,cmd==="unchanged"?1:0);
+    assert.deepEqual(h.sent(),[]);
+  });
+
+test("status retry checks legacy templates and keeps independent outcomes",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/close"));await h.send(h.admin(81,"/reset"));
+  h.db.tx(()=>{
+    for(const text of ["话题 81 · 本地会话已开启，未重复操作。","状态未变 /trust","UID 11 · 话题 81 · 永久信任"])
+      h.db.push({type:"notice",chat:-100123,thread:text.startsWith("话题")?undefined:81,text},5000);
+    h.db.push({type:"notice",chat:11,text:"验证有效，可以发送消息。"},5000);
+    h.db.push({type:"receipt",chat:11,uid:11,kind:"outcome",text:"未能确认投递，任务 202"},5000);
+  });
+  await finishStatus(h);
+  assert.deepEqual(h.notes().map(n=>n.text),["未能确认投递，任务 202"]);
+  assert.ok(h.notes(-100123).every(n=>!/(已开启|永久信任|状态未变)/.test(n.text)));
+});
