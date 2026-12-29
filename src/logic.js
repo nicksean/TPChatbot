@@ -178,7 +178,7 @@ export class Logic {
 
   answer(u,x) {
     const c=u.challenge;
-    let changed=false, success, wrong, text="验证无效或已过期，请重发消息。";
+    let changed=false, success, attempt, text;
     if(!u.ban && !u.closed && c && c.token===x.token && c.mid===x.mid && c.until>this.now()) {
       changed=true;
       if(x.choice===c.correct) {
@@ -194,19 +194,19 @@ export class Logic {
       } else if(++c.fail>=3) {
         u.strikes=Math.min(4,(u.strikes||0)+1);
         const minutes=[5,15,30,60][u.strikes-1];
-        text="请在 "+minutes+" 分钟后重试并重发消息。";
         this.cancelBuffer(u,"验证未通过");
         expire(u);
         if(u.cooldown) endRestriction(u,u.cooledAt,u.cooldown,"cooldown",this.now());
         u.cooledAt=this.now();
         u.cooldown=u.cooledAt+minutes*60000;
+        attempt={epoch:u.epoch,cooldownUntil:u.cooldown};
       } else {
         text="答案错误，请重试。";
-        wrong={epoch:u.epoch,quizMid:c.mid,wrongAttempt:c.fail};
+        attempt={epoch:u.epoch,quizMid:c.mid,wrongAttempt:c.fail};
       }
-    }
+    } else text="验证无效或已过期，请重发消息。";
     if(!u.ban && (changed || !(u.cooldown>this.now())))
-      this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text,...(success??wrong)});
+      this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text,...(success??attempt)});
     if(success) this.release(u);
     return changed;
   }

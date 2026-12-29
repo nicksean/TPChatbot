@@ -1,4 +1,4 @@
-import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,albumOutcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
+import {quote,duration,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,albumOutcome,receiptBody,closedText,pausedAlbum} from "./feedback.js";
 import {setClosed,hasWriteRoom,beforeUnban,liftBan,crossedReopen} from "./denials.js";
 import {replyRefusal,staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
@@ -759,11 +759,20 @@ export class Engine extends Logic {
     if(uid>0 && ["quiz","notice","answerNotice","answered"].includes(x.type)) {
       if(x.type==="notice" && !this.currentStart(x,u)) return db.delivery(()=>db.finish(row));
       // Drop superseded attempts and legacy wrong-answer popups without
-      // a matching quiz. Cooldown and delivery notices are independent.
+      // a matching quiz. Delivery receipts are independent.
       if(x.type==="answerNotice" && (x.wrongAttempt!==undefined || x.text==="答案错误，请重试。")) {
         const c=u?.challenge;
         if(!c || u.ban || u.closed || u.epoch!==x.epoch || c.mid!==x.quizMid ||
            c.fail!==x.wrongAttempt || !(c.until>this.now())) return db.delivery(()=>db.finish(row));
+      }
+      // A third miss retires the quiz. Its advice is valid only for the
+      // resulting cooldown. Old unversioned advice cannot prove ownership.
+      if(x.type==="answerNotice" && (x.cooldownUntil!==undefined ||
+         /^请在 (?:5|15|30|60) 分钟后重试并重发消息。$/.test(x.text))) {
+        const left=x.cooldownUntil-this.now();
+        if(!u || u.ban || u.closed || u.epoch!==x.epoch || u.cooldown!==x.cooldownUntil || !(left>0))
+          return db.delivery(()=>db.finish(row));
+        x.text="请在 "+duration(left)+"后重试并重发消息。";
       }
       // A newer verification, even in the same topic, cannot validate an
       // earlier quiz. Unversioned success jobs cannot establish ownership.

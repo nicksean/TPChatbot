@@ -2318,10 +2318,45 @@ test("wrong callback retry: suppress only unprovable legacy advice",async t=>{
   const h=setup(t);
   h.db.tx(()=>{
     for(const [cb,text] of [["1","答案错误，请重试。"],["2","验证无效或已过期，请重发消息。"],
-      ["3","请在 5 分钟后重试并重发消息。"]])
+      ["3","请在 5 分钟后重试并重发消息。"],["4","请在 15 分钟后重试并重发消息。"],
+      ["5","请在 30 分钟后重试并重发消息。"],["6","请在 60 分钟后重试并重发消息。"]])
       h.db.push({type:"answerNotice",uid:11,cb,text},2000);
   });
   h.restart();await h.tick(3000);
-  assert.deepEqual(h.calls.filter(c=>c.method==="answerCallbackQuery").map(c=>c.callback_query_id),["2","3"]);
+  assert.deepEqual(h.calls.filter(c=>c.method==="answerCallbackQuery").map(c=>c.callback_query_id),["2"]);
   assert.equal(h.meta().pending,0);
 });
+
+for(const change of ["live","trust","reset","close","reopen","ban","unban","expired","replaced"])
+  for(const cold of [false,true])test("cooldown callback retry: "+change+" cold="+cold,async t=>{
+    const h=setup(t),sent=[];
+    await h.send(h.admin(81,"/reset"));
+    await h.send(h.fresh(101));
+    const c=h.db.user(11).challenge,wrong=()=>h.answer(11,c,(c.correct+1)%4);
+    await h.send(wrong());await h.send(wrong());
+    const third=wrong(),id=third.callback_query.id;
+    let retries=cold?2:1;
+    h.override=(m,b)=>{
+      if(m!=="answerCallbackQuery" || b.callback_query_id!==id)return;
+      if(retries>0){retries--;return {retry:2};}
+      sent.push(b.text);
+    };
+    await h.send(third);
+    if(cold){h.restart();await h.tick(2000);h.restart();}
+    assert.equal(retries,0);
+    const end=h.db.user(11).cooldown;
+    await h.tick(250);
+    if(["trust","reset","ban","close"].includes(change))await h.send(h.admin(81,"/"+change));
+    if(change==="reopen"){await h.send(h.admin(81,"/close"));await h.send(h.admin(81,"/open"));}
+    if(change==="unban"){await h.send(h.admin(81,"/ban"));await h.send(h.admin(81,"/unban"));}
+    if(change==="replaced")h.db.tx(()=>{
+      const u=h.db.user(11);u.cooldown=end+60000;h.db.save(u);
+    });
+    if(change==="expired")await h.tick(end-h.now());
+    else await h.tick(1750);
+    await h.cold(third);await h.tick(3000);
+    assert.deepEqual(sent,change==="live"?["请在 4 分钟 "+(cold?56:58)+" 秒后重试并重发消息。"]:[]);
+    assert.deepEqual(h.sent(),[]);
+    assert.equal(h.notes().filter(r=>r.text.includes("验证未通过") && r.text.includes("未转发")).length,1);
+    assert.equal(h.meta().pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
+  });

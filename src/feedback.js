@@ -29,7 +29,7 @@ const reasons={
   unverified:"验证前相册需间隔 10 秒。"
 };
 
-function duration(ms,muted=false) {
+export function duration(ms,muted=false) {
   const seconds=Math.ceil(ms/1000);
   if(muted && seconds>55) {
     const minutes=Math.ceil(seconds/60);

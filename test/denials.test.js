@@ -175,3 +175,95 @@ test("a third refused album gets a deferred warning after the per-user alert buc
   assert.deepEqual(h.notes().map(c=>c.reply_parameters.message_id),[7,9,11]);
   assert.equal(h.meta().pending,0);
 });
+
+for(const kind of ["mute","mediaMute","personal"])for(const legacy of [false,true])
+  test("flood GC retains the full delivery horizon: "+kind+" legacy="+legacy,async t=>{
+    const h=setup(t);
+    h.advance(DAY-h.now()%DAY+300);
+    const start=h.now(),personal=kind==="personal",stop=personal?start+DAY-300:start+(kind==="mute"?60000:900000);
+    const v=personal ? {hits:[],media:{day:Math.floor(start/DAY),count:100,items:[],groups:[],hits:[]},
+      mediaStoppedAt:start,mediaStop:stop} : {hits:[],mutedAt:start,until:stop};
+    h.db.tx(()=>{
+      if(legacy) h.db.run("INSERT INTO rates VALUES(?,?,?)","flood:11",JSON.stringify(v),start);
+      else h.db.saveFlood(11,v,start);
+    });
+    const stamp=()=>h.raw.prepare("SELECT stamp FROM rates WHERE id='flood:11'").get()?.stamp;
+    if(!legacy) assert.equal(stamp(),stop);
+    await h.tick(30000);
+    const old=h.fresh(201);
+    if(personal) old.message.photo=[{}];
+    else {
+      const before=h.meta().write;
+      assert.equal(await h.send(old),200);
+      assert.equal(h.meta().write,before);
+    }
+    await h.tick(DAY-20000);h.restart();
+    await h.bot.scheduledCleanup();
+    assert.equal(stamp(),stop);
+    await h.send(old);await h.tick(2000);
+    assert.deepEqual(h.sent(),[]);
+    const fresh=h.fresh(202);
+    if(personal) fresh.message.photo=[{}];
+    await h.send(fresh);await h.tick(2000);
+    assert.deepEqual(h.sent(),[202]);
+    assert.equal(h.meta().pending,0);
+    assert.equal(await h.ctx.storage.getAlarm(),null);
+  });
+
+test("flood GC advances old rows in bounded batches and keeps the latest cutoff",t=>{
+  const h=setup(t),start=h.now(),stop=start+7200000;
+  h.db.tx(()=>{
+    for(let i=1;i<=24;i++) h.db.run("INSERT INTO rates VALUES(?,?,?)","flood:"+i,
+      JSON.stringify({hits:[],until:stop,mediaStop:start+60000}),start);
+    h.db.run("INSERT INTO rates VALUES('other',1,?)",start+1);
+  });
+  const count=()=>h.raw.prepare("SELECT count(*) n FROM rates").get().n;
+  h.advance(DAY+10);h.db.collect(true);
+  assert.equal(count(),25);
+  h.restart();h.db.collect(true);
+  assert.equal(count(),24);
+  h.advance(stop+DAY-h.now());h.db.collect(true);
+  assert.equal(count(),24);
+  h.advance(1);h.db.collect(true);
+  assert.equal(count(),0);
+});
+
+test("flood GC protects legacy media counts and expires ordinary rows normally",t=>{
+  const h=setup(t),start=h.now(),day=Math.floor(start/DAY),stop=(day+1)*DAY;
+  h.db.tx(()=>{
+    h.db.run("INSERT INTO rates VALUES(?,?,?)","flood:11",JSON.stringify({hits:[],media:{day,count:100}}),start);
+    h.db.saveFlood(12,{hits:[],media:{day,count:99}},start);
+    h.db.saveFlood(13,{hits:[],until:start+1000,mediaStop:stop},start);
+  });
+  h.advance(DAY+1);h.db.collect(true);
+  assert.ok(h.db.flood(11));assert.ok(!h.db.flood(12));assert.ok(h.db.flood(13));
+  h.advance(stop+DAY+1-h.now());h.db.collect(true);
+  assert.ok(!h.db.flood(11));assert.ok(!h.db.flood(13));
+});
+
+test("flood GC repairs legacy rows atomically and returns to indexed cleanup",t=>{
+  const h=setup(t),start=h.now(),stop=start+60000;
+  h.db.tx(()=>{
+    h.db.run("INSERT INTO rates VALUES('flood:11',?,?)",JSON.stringify({hits:[],until:stop}),start);
+    h.db.run("INSERT INTO rates VALUES('other',1,?)",start);
+  });
+  h.advance(DAY+1);
+  const sql=h.ctx.storage.sql,exec=sql.exec;
+  sql.exec=(s,...args)=>{
+    if(s.startsWith("UPDATE config"))throw Error("rollback");
+    return exec(s,...args);
+  };
+  assert.throws(()=>h.db.collect(true),/rollback/);
+  sql.exec=exec;
+  assert.equal(h.meta().floodGcUntil,undefined);
+  assert.equal(h.raw.prepare("SELECT count(*) n FROM rates WHERE stamp=?").get(start).n,2);
+  h.restart();h.db.collect(true);
+  assert.equal(h.raw.prepare("SELECT stamp FROM rates").get().stamp,stop);
+  h.advance(2*DAY+1);h.restart();
+  const now=h.now();
+  h.db.tx(()=>h.db.saveFlood(12,{hits:[],until:now+60000},now));
+  h.advance(DAY+1);h.db.collect(true);
+  assert.ok(!h.db.flood(11));assert.ok(h.db.flood(12));
+  h.advance(60000);h.db.collect(true);
+  assert.ok(!h.db.flood(12));
+});

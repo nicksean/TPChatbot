@@ -32,6 +32,14 @@ export class BudgetError extends Error {
 export class ScopeError extends Error {}
 export class QueueFull extends Error {}
 export class InvalidUser extends Error {}
+
+// Only GC uses a flood row's stamp. Preserve a full day of replay protection
+// after the last restriction ends without extending the restriction itself.
+function floodStamp(v,now) {
+  const a=v.media;
+  const legacyEnd=a?.count>=MEDIA.personal && Number.isSafeInteger(a.day) ? (a.day+1)*DAY : 0;
+  return Math.max(now,v.until||0,v.mediaStop||0,legacyEnd);
+}
 const encode = JSON.stringify;
 export const SKIP=Symbol("skip write");
 
@@ -190,7 +198,7 @@ export class Store {
   }
   saveFlood(uid,v,now) {
     this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
-      "flood:"+uid,encode(v),now);
+      "flood:"+uid,encode(v),floodStamp(v,now));
   }
   quiet(uid,onWait) {
     const remaining=(this.flood(uid)?.until||0)-this.now();
@@ -932,6 +940,38 @@ export class Store {
     this.run("INSERT INTO users VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET thread=excluded.thread,data=excluded.data",
       u.uid,u.thread||null,encode(u));
   }
+  collectRates(m,now) {
+    // Old rows used the last write, at most a day before the restriction
+    // ended. Two days after upgrade all such rows are safe to collect.
+    m.floodGcUntil??=now+2*DAY;
+    if(now>m.floodGcUntil) {
+      this.run("DELETE FROM rates WHERE rowid IN (SELECT rowid FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24)",now-DAY);
+      return;
+    }
+    // Bound the candidates before inspecting old values. Move protected
+    // rows out of the batch so they cannot starve unrelated cleanup.
+    this.operations++;
+    const cursor=this.sql.exec("SELECT rowid,CASE WHEN id GLOB 'flood:*' THEN value END AS flood "+
+      "FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24",now-DAY);
+    const rows=cursor.toArray(),expired=[],keep=[],args=[];
+    m.read+=cursor.rowsRead;
+    for(const row of rows) {
+      if(row.flood) {
+        let v;
+        try { v=JSON.parse(row.flood); } catch { /* invalid expired record */ }
+        const stamp=v && floodStamp(v,0);
+        if(Number.isSafeInteger(stamp) && stamp>=now-DAY) {
+          keep.push(row.rowid);
+          args.push(row.rowid,stamp);
+          continue;
+        }
+      }
+      expired.push(row.rowid);
+    }
+    if(keep.length) this.run("UPDATE rates SET stamp=CASE rowid "+keep.map(()=>"WHEN ? THEN ?").join(" ")+
+      " END WHERE rowid IN ("+keep.map(()=>"?").join(",")+")",...args,...keep);
+    if(expired.length) this.run("DELETE FROM rates WHERE rowid IN ("+expired.map(()=>"?").join(",")+")",...expired);
+  }
   collect(manual=false) {
     const now=this.now(), pressure=this.sql.databaseSize>=LIMITS.pressure;
     let next;
@@ -986,7 +1026,7 @@ export class Store {
       }
       const writes=m.write;
       this.run("DELETE FROM seen WHERE update_id IN (SELECT update_id FROM seen WHERE stamp<? ORDER BY stamp LIMIT 24)",now-2*DAY);
-      this.run("DELETE FROM rates WHERE rowid IN (SELECT rowid FROM rates WHERE stamp<? ORDER BY stamp LIMIT 24)",now-DAY);
+      this.collectRates(m,now);
       this.run("DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE due IS NULL AND born<? ORDER BY born LIMIT 16)",now-7*DAY);
       // No alarm loop. Back off when cleanup has no effect even after restart.
       const progress=removed>0 || m.write>writes;
